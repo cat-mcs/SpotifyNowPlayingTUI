@@ -1,0 +1,114 @@
+# nowplaying
+
+A now-playing pane for the Linux terminal: live spectrum, synced lyrics, cover art and your Spotify library. It works with the Spotify app you already have running, so there is no login, no API key and no developer account.
+
+![nowplaying beside a playlist, with one song queued](docs/screenshot.png)
+
+## Features
+
+- **Any player** that supports MPRIS (Spotify, Firefox, VLC, mpv, …): track info, seek, volume, shuffle, repeat
+- **Spectrum** in four styles, drawn from what your speakers are playing
+- **Synced lyrics** from [lrclib.net](https://lrclib.net)
+- **Cover art**, sharp in terminals with the kitty graphics protocol and as coloured blocks elsewhere
+
+With the Spotify desktop app there is also a library:
+
+- Your playlists, folders and Liked Songs
+- Search that copes with accents, punctuation and typos, over every song the app has stored
+- Online search, artists and albums, showing only what can be played in your country
+- A queue, and songs that are not available are marked instead of skipped over
+
+Colours are [Catppuccin Mocha](https://catppuccin.com).
+
+## Requirements
+
+- Linux, Python 3.10 or newer, and PyGObject
+- [cava](https://github.com/karlstav/cava) for the spectrum (PipeWire or PulseAudio)
+- Pillow for covers
+- A [Nerd Font](https://www.nerdfonts.com) for the icons
+- For the library: the official Spotify desktop app (Flatpak, distribution package or Snap)
+
+| Distribution | Command |
+|---|---|
+| Fedora | `sudo dnf install python3-gobject python3-pillow cava` |
+| Debian, Ubuntu | `sudo apt install python3-gi python3-pil cava` |
+| Arch | `sudo pacman -S python-gobject python-pillow cava` |
+
+## Install
+
+```sh
+git clone https://github.com/cat-mcs/nowplaying.git
+cd nowplaying
+./install.sh
+```
+
+This installs for your user only, into `~/.local`. Run it again after `git pull` to update; `./install.sh --remove` uninstalls.
+
+Then start `nowplaying`. If something is missing, `nowplaying --check` shows what was found. The library needs a window of at least 100 columns or 30 rows.
+
+## Keys
+
+| Key | Action |
+|---|---|
+| `space` | play / pause |
+| `p` `n` | previous / next song (`n` plays the queue first) |
+| `,` `.` | back / forward 5 seconds |
+| `-` `=` | volume |
+| `z` `r` | shuffle / repeat |
+| `v` `y` | spectrum / lyrics |
+| `\` `\|` | next / previous spectrum style |
+| `h` `j` `k` `l`, arrows | move; `h` / `l` also close and open folders |
+| `g` `G` | top / bottom of the list |
+| `enter` | play the song, open the artist or album |
+| `shift+enter` | queue the song, again to take it out |
+| `o` | play the whole list |
+| `1` `2` `3` | playing now / playlists / search |
+| `/` | find in this list |
+| `a` | playlist, album, artist of the current song |
+| `0` | hide or show the library |
+| `q` | quit |
+
+To search everything, press `3`, type, then `enter`. The mouse works too: click, scroll, or click on the time and volume bars.
+
+`nowplaying --line track` and `--line bar` print one line for status bars and fetch tools.
+
+## How it works
+
+| File | Job |
+|---|---|
+| `app.py` | layout, keys, main loop |
+| `player.py` | talks to the player over D-Bus (MPRIS) |
+| `cava.py`, `designs.py` | spectrum data and styles |
+| `extras.py` | cover art and lyrics |
+| `library.py` | the library pane |
+| `spotify_db.py`, `protobuf.py` | read the Spotify app's local database; never write to it |
+| `search.py` | search over that data |
+| `online.py` | online search, artists and albums |
+| `upnext.py` | the queue |
+
+### Privacy
+
+Your library stays on your computer, in `~/.cache/nowplaying-*`. These services are contacted:
+
+- `lrclib.net`: title, artist, album and length of the current song, while lyrics are open
+- `open.spotify.com` and Spotify's image server: the current song's cover, album and artist, and the lists and pages you open
+- `api.deezer.com` and `musicbrainz.org`: the words of an online search, to find out what they mean
+
+### Limits
+
+- The library relies on undocumented Spotify files and web pages. A Spotify update can break it; playback controls, spectrum and lyrics do not depend on it.
+- Spotify offers no way to add to its own queue from outside, so the queue lives in nowplaying and only runs while it is open.
+- Long discographies are incomplete: the public pages list only part of them.
+- Choosing a specific song may not work with a free Spotify account; this has not been tested.
+- Right now only the Flatpak version of Spotify has been tested in daily use.
+
+## Development
+
+```sh
+python3 -m unittest        # uses a fake player, never touches your music or the network
+ruff check . && ruff format --check .
+```
+
+## Licence
+
+[MIT](LICENSE). This is an unofficial project, not affiliated with or endorsed by Spotify.

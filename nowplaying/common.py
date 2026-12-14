@@ -1,0 +1,145 @@
+# Shared by every part of nowplaying: text widths, clean-up of foreign text, web requests, files in ~/.cache.
+import os
+import re
+import unicodedata
+import urllib.request
+
+CACHE_DIR = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+
+
+def cache_path(name):
+    return os.path.join(CACHE_DIR, "nowplaying-" + name)
+
+
+def spotify_dirs():  # where the Spotify app keeps its files: Flatpak, normal package, Snap
+    home = os.path.expanduser("~")
+    return [
+        home + "/.var/app/com.spotify.Client/cache/spotify",
+        os.path.join(CACHE_DIR, "spotify"),
+        home + "/snap/spotify/common/.cache/spotify",
+        home + "/snap/spotify/current/.cache/spotify",
+    ]
+
+
+def load_text(name):
+    try:
+        with open(cache_path(name)) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def save_text(name, text):  # whole file or nothing; readable by the user only
+    path = cache_path(name)
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        with open(os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            f.write(text)
+        os.replace(path + ".tmp", path)
+        return True
+    except OSError:
+        return False
+
+
+def fetch(url, limit=20 << 20, agent="Mozilla/5.0"):
+    req = urllib.request.Request(url, headers={"User-Agent": agent})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return r.read(limit)
+
+
+# ---- text ----
+MARKS = re.compile("[̀-ͯ⃐-⃿​-‏︀-️]")  # stacked accents and joiners upset column widths
+
+
+def clean(s):  # also drops escape codes hidden in a title
+    return MARKS.sub(
+        "",
+        unicodedata.normalize("NFC", "".join(c if c.isprintable() or c == "‍" else " " for c in str(s or ""))),
+    )
+
+
+def cw(c):
+    return 0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in "WF" else 1
+
+
+def width(s):
+    return len(s) if s.isascii() else sum(map(cw, s))
+
+
+def fit(s, w):  # cut to at most w terminal cells
+    if width(s) <= w:
+        return s
+    out, n = [], 0
+    for c in s:
+        if n + cw(c) > w - 1:
+            break
+        out.append(c)
+        n += cw(c)
+    return "".join(out) + "…" if w > 0 else ""
+
+
+def cell(s, w):  # cut or pad to exactly w terminal cells
+    s = fit(s, w)
+    return s + " " * (w - width(s))
+
+
+def wrap(s, w):  # break at spaces, or anywhere in text written without them
+    rows, part = [], ""
+    for word in s.split(" "):
+        if part and width(part) + 1 + width(word) <= w:
+            part += " " + word
+            continue
+        if part:
+            rows.append(part)
+        while width(word) > w > 1:
+            n = i = 0
+            while n + cw(word[i]) <= w:
+                n += cw(word[i])
+                i += 1
+            rows.append(word[:i])
+            word = word[i:]
+        part = word
+    return rows + [part]
+
+
+def mmss(secs):
+    s = max(0, int(secs))
+    return "%d:%02d" % (s // 60, s % 60)
+
+
+# ---- comparing names ----
+def norm(s):
+    return "".join(c for c in str(s).casefold() if c.isalnum())
+
+
+def bare(s):
+    return re.sub(r"\s*[\(\[](feat|ft|with)\b.*?[\)\]]", "", str(s), flags=re.I).strip()  # without (feat. …)
+
+
+PLAIN = str.maketrans(
+    {
+        "$": "s",
+        "ø": "o",
+        "ł": "l",
+        "æ": "ae",
+        "œ": "oe",
+        "ß": "ss",
+        "đ": "d",
+        "ð": "d",
+        "þ": "th",
+        "ı": "i",
+        "&": " and ",
+        "'": "",
+        "’": "",
+        "‘": "",
+        "`": "",
+    }
+)
+
+
+def fold(s):  # as typed on a plain keyboard: 'Sigur Rós' -> 'sigur ros', 'JAŸ-Z' -> 'jay z'
+    s = str(s).casefold().translate(PLAIN)
+    if not s.isascii():
+        s = "".join(c for c in unicodedata.normalize("NFKD", s) if not unicodedata.combining(c))
+    s = re.sub(r"(?<=\b\w)\.(?=\w\b)", "", s)  # R.E.M. -> rem
+    return " ".join(re.sub(r"[\W_]+", " ", s).split())

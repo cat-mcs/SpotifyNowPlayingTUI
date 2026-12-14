@@ -1,0 +1,125 @@
+# The spectrum's data: runs cava (https://github.com/karlstav/cava) and keeps it running.
+import os
+import shutil
+import subprocess
+import threading
+import time
+
+CONFIG = """[general]
+framerate = 60
+bars = {bars}
+[input]
+method = {method}
+source = auto
+[output]
+method = raw
+raw_target = /dev/stdout
+data_format = ascii
+ascii_max_range = {top}
+bar_delimiter = 59
+frame_delimiter = 10
+channels = {channels}
+mono_option = average
+[smoothing]
+monstercat = 1
+noise_reduction = 70
+"""
+
+
+def available():
+    return bool(shutil.which("cava"))
+
+
+def runtime(name):
+    return os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", name)
+
+
+def methods():  # sound systems to try, the likeliest first
+    return ["pipewire", "pulse"] if os.path.exists(runtime("pipewire-0")) else ["pulse", "pipewire"]
+
+
+def launch(bars, top, stereo, method):
+    path = runtime("nowplaying-cava-%d.conf" % os.getuid())
+    with open(path, "w") as f:
+        f.write(CONFIG.format(bars=bars, top=top, method=method, channels="stereo" if stereo else "mono"))
+    return subprocess.Popen(
+        ["cava", "-p", path],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        bufsize=0,
+    )
+
+
+class Cava:
+    QUIET = 3  # cava sends frames even in silence; none for this long = it hangs
+    methods = None  # shared: the one that worked last is tried first
+
+    def __init__(self, bars, top, stereo):
+        if not Cava.methods:
+            Cava.methods = methods()
+        self.args = bars * (2 if stereo else 1), top, stereo
+        self.bars, self.stereo = bars, stereo
+        self.proc = None
+        self.pause = 0.2
+        self.start()
+
+    def start(self):
+        self.buf = b""
+        self.worked = False
+        self.seen = time.monotonic()
+        self.retry = None
+        try:
+            self.proc = launch(*self.args, Cava.methods[0])
+        except OSError:
+            self.lost()
+
+    def stop(self):  # without waiting for it to finish
+        p, self.proc = self.proc, None
+        if not p:
+            return
+
+        def reap():
+            try:
+                p.wait(2)
+            except Exception:
+                p.kill()
+                p.wait()
+            p.stdout.close()
+
+        p.terminate()
+        threading.Thread(target=reap, daemon=True).start()
+
+    def lost(self):  # e.g. PipeWire was restarted: try again, less and less often
+        if not self.worked:
+            Cava.methods = Cava.methods[1:] + Cava.methods[:1]  # perhaps this cava or system lacks that one
+        self.stop()
+        self.retry = time.monotonic() + self.pause
+        self.pause = min(15, self.pause * 2)
+
+    def check(self):
+        now = time.monotonic()
+        if self.retry and now >= self.retry:
+            self.start()
+        elif self.proc and now - self.seen > self.QUIET:
+            self.lost()
+
+    def read(self):  # -> (top, bottom) bar heights of the newest frame, or None
+        chunk = os.read(self.proc.stdout.fileno(), 65536)
+        if not chunk:
+            self.lost()
+            return None
+        self.seen = time.monotonic()
+        *frames, self.buf = (self.buf + chunk).split(b"\n")
+        if not frames:
+            return None
+        try:
+            vals = [max(1, int(x)) for x in frames[-1].split(b";") if x]
+        except ValueError:
+            return None
+        if len(vals) != self.args[0]:
+            return None
+        self.pause = 1
+        self.worked = True
+        # cava lists the left channel reversed (bass in the middle), then the right
+        return (vals[self.bars - 1 :: -1], vals[self.bars :]) if self.stereo else (vals, vals)

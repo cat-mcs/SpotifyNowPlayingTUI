@@ -1,4 +1,4 @@
-# nowplaying
+# SpotifyNowPlayingTUI
 
 A now-playing pane for the Linux terminal: live spectrum, synced lyrics, cover art and your Spotify library. It works with the Spotify app you already have running, so there is no login, no API key and no developer account.
 
@@ -37,14 +37,14 @@ It takes its colours from your terminal's theme, light or dark, spectrum include
 ## Install
 
 ```sh
-git clone https://github.com/cat-mcs/nowplaying.git
-cd nowplaying
+git clone https://github.com/cat-mcs/SpotifyNowPlayingTUI.git
+cd SpotifyNowPlayingTUI
 ./install.sh
 ```
 
 This installs for your user only, into `~/.local`. Run it again after `git pull` to update; `./install.sh --remove` uninstalls.
 
-Then start `nowplaying`. If something is missing, `nowplaying --check` shows what was found. The library needs a window of at least 100 columns or 30 rows.
+The command is `nowplaying`. If something is missing, `nowplaying --check` shows what was found. The library needs a window of at least 100 columns or 30 rows.
 
 ## Keys
 

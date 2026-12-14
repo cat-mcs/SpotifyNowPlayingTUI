@@ -12,7 +12,7 @@ import unittest.mock
 os.environ["XDG_CACHE_HOME"] = tempfile.mkdtemp(prefix="nowplaying-test-")
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
-from nowplaying import app, cava, common, designs, extras, library, online, player, search, spotify_db
+from nowplaying import app, cava, common, designs, extras, library, online, player, search, spotify_db, theme
 
 
 def tid(n):
@@ -213,7 +213,7 @@ class PaneTest(unittest.TestCase):
         self.draw()
 
     def draw(self):
-        return self.pane.draw(100, 14, app.COLOURS, True)
+        return self.pane.draw(100, 14, app.colours(), True)
 
     def test_missing_song_is_marked_and_refused(self):
         self.assertIn("n/a", self.draw()[4])
@@ -383,6 +383,47 @@ class Parts(unittest.TestCase):
             lines, _, _ = app.info("a.b.c.d", p, 5, lay, None)
             for l in lines[1:]:
                 self.assertLessEqual(common.width(app.ANSI.sub("", l)), lay.text)
+
+    def test_theme(self):
+        self.addCleanup(theme.theme.use, theme.catppuccin("mocha"))
+        reply = b"\x1b]4;5;rgb:d3/36/82\x07\x1b]10;rgb:8383/9494/9696\x1b\\\x1b]11;rgb:0000/2b2b/3636\x07\x1b[?62;4c"
+        self.assertEqual(theme.parse(reply), ((0, 43, 54), (131, 148, 150), {5: (211, 54, 130)}))
+        for name in theme.CATPPUCCIN:
+            c = theme.catppuccin(name)
+            self.assertEqual(theme.derive(c["bg"], c["text"], {}), c)
+        vga = {
+            i: theme.rgb(h)
+            for i, h in enumerate("000000 aa0000 00aa00 aa5500 0000aa aa00aa 00aaaa aaaaaa".split())
+        }
+        for bg, text in (
+            ((0, 0, 0), (170, 170, 170)),
+            ((255, 255, 255), (0, 0, 0)),
+            ((0, 43, 54), (131, 148, 150)),
+        ):
+            for ansi in (vga, {}):
+                c = theme.derive(bg, text, ansi)
+                for k in ("accent", "second", "good", "warn", "dim"):
+                    self.assertGreaterEqual(theme.contrast(c[k], bg), 2.5, (k, bg))
+                self.assertGreater(theme.contrast(c["text"], c["sel"]), 3)
+                theme.theme.use(c)
+                self.assertTrue(designs.d_led([3] * 20, [], 4, 40, {}))
+
+    def test_bright_shades(self):
+        dark = {i: theme.rgb("458588") for i in range(1, 7)} | {i: theme.rgb("83a598") for i in range(9, 15)}
+        self.assertEqual(theme.derive((40, 40, 40), (235, 219, 178), dark)["second"], theme.rgb("83a598"))
+        light = {i: theme.rgb("268bd2") for i in range(1, 7)} | {i: theme.rgb("586e75") for i in range(9, 15)}
+        self.assertEqual(theme.derive((253, 246, 227), (101, 123, 131), light)["second"], theme.rgb("268bd2"))
+
+    def test_konsole_scheme(self):
+        home = tempfile.mkdtemp(prefix="nowplaying-data-")
+        os.makedirs(home + "/konsole")
+        with open(home + "/konsole/My.colorscheme", "w") as f:
+            f.write(
+                "[Background]\nColor=1,2,3\n\n[Color5]\nBold=false\nColor=9,8,7\n\n[Color5Intense]\nColor=6,6,6\n\n[Foreground]\nColor=200,200,200\n"
+            )
+        with unittest.mock.patch.dict(os.environ, XDG_DATA_HOME=home, XDG_DATA_DIRS="/nowhere"):
+            self.assertEqual(theme.konsole_scheme((1, 2, 3), (200, 200, 200)), {5: (9, 8, 7), 13: (6, 6, 6)})
+            self.assertEqual(theme.konsole_scheme((1, 2, 4), (200, 200, 200)), {})
 
     def test_snappy(self):
         self.assertEqual(spotify_db.unsnappy(b"\x0a" + b"\x04ab" + bytes([2 | 7 << 2, 2, 0])), b"ab" * 5)

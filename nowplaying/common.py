@@ -1,4 +1,5 @@
-# Shared by every part of nowplaying: text widths, clean-up of foreign text, web requests, files in ~/.cache.
+"""Shared by every part of nowplaying: text widths, clean-up of foreign text, web requests, files in ~/.cache."""
+
 import os
 import re
 import unicodedata

@@ -1,7 +1,9 @@
-# Cover art and lyrics for nowplaying. No login or API key.
-#   - cover: the image link the player itself gives over MPRIS. Drawn with the kitty graphics protocol where the
-#     terminal has it (Konsole, kitty, Ghostty, WezTerm), otherwise as coloured half blocks.
-#   - lyrics: lrclib.net, a free public database. Only asked while the lyrics view is open.
+"""Cover art and lyrics for nowplaying. No login or API key.
+- cover: the image link the player itself gives over MPRIS. Drawn with the kitty graphics protocol where the
+  terminal has it (Konsole, kitty, Ghostty, WezTerm), otherwise as coloured half blocks.
+- lyrics: lrclib.net, a free public database. Only asked while the lyrics view is open.
+"""
+
 import base64
 import fcntl
 import io

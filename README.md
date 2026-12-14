@@ -18,7 +18,7 @@ With the Spotify desktop app there is also a library:
 - Online search, artists and albums, showing only what can be played in your country
 - A queue, and songs that are not available are marked instead of skipped over
 
-Colours are [Catppuccin Mocha](https://catppuccin.com).
+It takes its colours from your terminal's theme, light or dark, spectrum included. See [Colours](#colours).
 
 ## Requirements
 
@@ -72,6 +72,14 @@ To search everything, press `3`, type, then `enter`. The mouse works too: click,
 
 `nowplaying --line track` and `--line bar` print one line for status bars and fetch tools.
 
+## Colours
+
+![The same window in Catppuccin Mocha, Solarized Light, Gruvbox Dark and Vapor](docs/themes.png)
+
+nowplaying asks the terminal for its colours when it starts, so after changing the theme, start it again. The four [Catppuccin](https://catppuccin.com) flavours are recognised and use their official shades. Terminals that do not answer get Catppuccin Mocha.
+
+To pick one yourself, set `NOWPLAYING_THEME` to `mocha`, `macchiato`, `frappe` or `latte`.
+
 ## How it works
 
 | File | Job |
@@ -79,6 +87,7 @@ To search everything, press `3`, type, then `enter`. The mouse works too: click,
 | `app.py` | layout, keys, main loop |
 | `player.py` | talks to the player over D-Bus (MPRIS) |
 | `cava.py`, `designs.py` | spectrum data and styles |
+| `theme.py` | colours, from the terminal's theme |
 | `extras.py` | cover art and lyrics |
 | `library.py` | the library pane |
 | `spotify_db.py`, `protobuf.py` | read the Spotify app's local database; never write to it |
@@ -100,7 +109,7 @@ Your library stays on your computer, in `~/.cache/nowplaying-*`. These services 
 - Spotify offers no way to add to its own queue from outside, so the queue lives in nowplaying and only runs while it is open.
 - Long discographies are incomplete: the public pages list only part of them.
 - Choosing a specific song may not work with a free Spotify account; this has not been tested.
-- Right now only the Flatpak version of Spotify has been tested in daily use.
+- In daily use on Fedora with PipeWire, Konsole and the Flatpak version of Spotify. The Snap version and PulseAudio are supported but untested.
 
 ## Development
 

@@ -1,14 +1,9 @@
-# Now-playing pane for any MPRIS player (Spotify, Firefox, ...). Catppuccin Mocha.
-# keys: space play/pause · p / n previous/next · , / . seek 5s · - / = volume · z shuffle · r repeat
-#       the band under the track info shows the v spectrum (again, or \ and |: next/previous design) or the y lyrics
-#       library: hjkl or arrows move, h to your playlists, l to the songs, h / l or enter on a folder close / open it · enter play · shift+enter queue (again: take out) · o play the whole list · / find
-#                1 playing now · 2 playlists · 3 search · a playlist/album/artist of this song · 0 hide or show it
-#       mouse: wheel scrolls, click selects, click again plays, click on the time or volume bar sets it
-#              (shift-drag to select text) · q quit
-# Files: player.py the D-Bus side · cava.py + designs.py the spectrum · extras.py cover and lyrics
-#        library.py the library pane · spotify_db.py reads the Spotify app's own files · search.py searches them · online.py searches online
-#        upnext.py the queue · common.py shared helpers · tests/ the tests (python3 -m unittest)
-# The library needs 100+ columns or 30+ rows.
+"""The program itself: layout, drawing, keys and the main loop.
+
+Left: the current song, its cover, and a band with the spectrum or the lyrics. Right (or underneath in a tall
+window): the library. All keys are listed in the README.
+"""
+
 import os
 import re
 import select
@@ -23,16 +18,8 @@ from . import __version__, cava
 from .common import clean, fit, mmss, save_text, width
 from .designs import (
     DESIGNS,
-    DIM,
-    EMPTY,
-    GREEN,
     KEYW,
-    LAV,
-    LINE,
-    MAUVE,
-    PEACH,
     PILLS,
-    TEXT,
     B,
     R,
     blocks,
@@ -44,20 +31,25 @@ from .designs import (
 from .extras import Cover, Lyrics, cell_size
 from .library import Pane
 from .player import Clock, Player, pick, playing_id
+from .theme import detect, recall, theme
 
-COLOURS = dict(
-    R=R,
-    B=B,
-    mauve=fg(MAUVE),
-    lav=fg(LAV),
-    text=fg(TEXT),
-    dim=fg(DIM),
-    green=fg(GREEN),
-    off=fg(EMPTY),
-    line=fg(LINE),
-    sel="\x1b[48;2;49;50;68m",
-    sel2="\x1b[48;2;24;24;37m",
-)
+
+def colours():  # the escape codes the library and the lyrics are drawn with
+    bg = lambda c: "\x1b[48;2;%d;%d;%dm" % c
+    t = theme
+    return dict(
+        R=R,
+        B=B,
+        mauve=fg(t.accent),
+        lav=fg(t.second),
+        text=fg(t.text),
+        dim=fg(t.dim),
+        green=fg(t.good),
+        off=fg(t.off),
+        line=fg(t.dim),
+        sel=bg(t.sel),
+        sel2=bg(t.sel2),
+    )
 
 
 # ---- layout ----
@@ -92,14 +84,14 @@ class Layout:
 
 def info(svc, p, secs, lay, design, queued=0):  # -> (lines, key hints, {line number: (bar name, its length)})
     w = lay.text
-    div = fg(LINE) + "─" * lay.w + R
+    div = fg(theme.dim) + "─" * lay.w + R
     vw = max(8, w - KEYW)
     if not svc:
         return (
             [
                 div,
-                key("Music") + fg(DIM) + "Nothing playing" + R,
-                key("") + fg(DIM) + "start Spotify and press play" + R,
+                key("Music") + fg(theme.dim) + "Nothing playing" + R,
+                key("") + fg(theme.dim) + "start Spotify and press play" + R,
             ],
             "",
             {},
@@ -114,15 +106,15 @@ def info(svc, p, secs, lay, design, queued=0):  # -> (lines, key hints, {line nu
     vol = p.get("Volume")
     times = mmss(secs) + " / " + (mmss(length) if length else "--:--")
     pills = max(8, min(PILLS, w - KEYW - len(times) - 2))  # shrink in narrow panes
-    icon = fg(GREEN) + "󰐊" if playing else fg(PEACH) + "󰏤"
-    on = lambda yes, s: fg(LAV if yes else DIM) + s + R
-    track = key("Track") + fg(MAUVE) + B + fit(title, vw) + R
-    by = key("Artist") + fg(LAV) + fit(artist, vw) + R
+    icon = fg(theme.good) + "󰐊" if playing else fg(theme.warn) + "󰏤"
+    on = lambda yes, s: fg(theme.second if yes else theme.dim) + s + R
+    track = key("Track") + fg(theme.accent) + B + fit(title, vw) + R
+    by = key("Artist") + fg(theme.second) + fit(artist, vw) + R
     at = (
         key("Time")
-        + blocks(round(pills * secs / length) if length else 0, pills, MAUVE)
+        + blocks(round(pills * secs / length) if length else 0, pills, theme.accent)
         + "  "
-        + fg(LAV)
+        + fg(theme.second)
         + times
         + R
     )
@@ -136,7 +128,7 @@ def info(svc, p, secs, lay, design, queued=0):  # -> (lines, key hints, {line nu
             + " "
             + status.lower()
             + R
-            + fg(DIM)
+            + fg(theme.dim)
             + " · "
             + svc.split(".")[3]
             + (" · shuffle" if p.get("Shuffle") else "")
@@ -145,7 +137,7 @@ def info(svc, p, secs, lay, design, queued=0):  # -> (lines, key hints, {line nu
             + R,
             track,
             by,
-            key("Album") + fg(DIM) + fit(clean(m.get("xesam:album")), vw) + R,
+            key("Album") + fg(theme.dim) + fit(clean(m.get("xesam:album")), vw) + R,
             at,
         ]
     bars = {lines.index(at): ("time", pills)}
@@ -153,9 +145,12 @@ def info(svc, p, secs, lay, design, queued=0):  # -> (lines, key hints, {line nu
         lines.append(
             key("Volume")
             + (
-                blocks(round(pills * min(1, vol)), pills, LAV) + "  " + fg(LAV) + "%d%%" % round(vol * 100)
+                blocks(round(pills * min(1, vol)), pills, theme.second)
+                + "  "
+                + fg(theme.second)
+                + "%d%%" % round(vol * 100)
                 if vol is not None
-                else fg(DIM) + "--"
+                else fg(theme.dim) + "--"
             )
             + R
         )
@@ -172,7 +167,7 @@ def info(svc, p, secs, lay, design, queued=0):  # -> (lines, key hints, {line nu
         if len(keys) + 3 + len(hint) > lay.w:
             break
         keys += "   " + hint
-    return lines, fg(DIM) + fit(keys, lay.w) + R, bars
+    return lines, fg(theme.dim) + fit(keys, lay.w) + R, bars
 
 
 # ---- screen ----
@@ -236,7 +231,9 @@ KEYS = {
     "\x7f": "backspace",
     "\b": "backspace",
 }
-TOKEN = re.compile(r"\x1b\[<(\d+);(\d+);(\d+)([Mm])|\x1b\[[0-9;?]*[ -/]*[@-~]|\x1bO.|[\s\S]")
+TOKEN = re.compile(
+    r"\x1b\[<(\d+);(\d+);(\d+)([Mm])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]|\x1bO.|[\s\S]"
+)
 
 
 def read_keys(fd):  # names, characters, or ('mouse', button, col, row)
@@ -255,6 +252,7 @@ class App:
     TICK = 0.1  # seconds between looks when no spectrum frame arrives
 
     def __init__(self):
+        self.colours = colours()
         self.player = Player()
         self.clock = Clock()
         self.screen = Screen()
@@ -361,7 +359,7 @@ class App:
             m.get("xesam:album") or "",
             (m.get("mpris:length") or 0) / 1e6,
         )
-        return self.lyrics.draw(lay.chars, n, COLOURS, secs)
+        return self.lyrics.draw(lay.chars, n, self.colours, secs)
 
     def draw(self):
         lay = self.lay
@@ -396,15 +394,15 @@ class App:
                 l + " " * (lay.text + 2 - width(ANSI.sub("", l))) + a for l, a in zip(lines[1:], art)
             ]
         if lay.half:
-            rule = fg(LINE) + "─" * lay.chars + R
+            rule = fg(theme.dim) + "─" * lay.chars + R
             lines += [rule, *self.draw_band(p, m, secs), rule]
         else:
-            lines.append(fg(LINE) + "─" * lay.w + R)
+            lines.append(fg(theme.dim) + "─" * lay.w + R)
         library = None
         if lay.box and svc:
             self.pane.track(playing_id(p), clean(m.get("xesam:title")))
             library = self.pane.draw(
-                lay.box[2], lay.box[3], COLOURS, p.get("PlaybackStatus") == "Playing", lay.box[0]
+                lay.box[2], lay.box[3], self.colours, p.get("PlaybackStatus") == "Playing", lay.box[0]
             )
         self.screen.draw(lines + ["", keys], lay, library)
         if lay.art and self.cover.sharp:
@@ -452,6 +450,8 @@ class App:
         sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h")
         try:
             tty.setcbreak(fd)
+            detect(fd)
+            self.colours = colours()
             self.loop(fd)
         except KeyboardInterrupt:
             pass
@@ -473,25 +473,25 @@ def once(what):  # one line for fastfetch: 'track' or 'bar'. Empty if nothing is
         return ""
     m = p["Metadata"]
     if what == "track":
-        icon = fg(GREEN) + "󰐊" if p.get("PlaybackStatus") == "Playing" else fg(PEACH) + "󰏤"
+        icon = fg(theme.good) + "󰐊" if p.get("PlaybackStatus") == "Playing" else fg(theme.warn) + "󰏤"
         artist = clean(", ".join(m.get("xesam:artist") or []))
         return (
             icon
             + " "
-            + fg(MAUVE)
+            + fg(theme.accent)
             + B
             + fit(clean(m.get("xesam:title")) or "Unknown", 34)
             + R
-            + (fg(DIM) + " · " + fg(LAV) + fit(artist, 26) + R if artist else "")
+            + (fg(theme.dim) + " · " + fg(theme.second) + fit(artist, 26) + R if artist else "")
         )
     length = (m.get("mpris:length") or 0) / 1e6
     secs = (p.get("Position") or 0) / 1e6
     if length:
         secs = min(secs, length)
     return (
-        blocks(round(PILLS * secs / length) if length else 0, PILLS, MAUVE)
+        blocks(round(PILLS * secs / length) if length else 0, PILLS, theme.accent)
         + "  "
-        + fg(LAV)
+        + fg(theme.second)
         + (mmss(secs) + " / " + mmss(length) if length else "")
         + R
     )
@@ -539,6 +539,7 @@ def main(args=None):
             sys.exit("nowplaying: needs a terminal")
         App().run()
     elif args[0] == "--line" and args[1:] in (["track"], ["bar"]):
+        recall()
         out = once(args[1])
         if out:
             print(out)

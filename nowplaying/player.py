@@ -1,5 +1,7 @@
-# The music player, over D-Bus (MPRIS): what is playing, the controls, and starting a song from a list.
-# Nothing here blocks the drawing loop: every call to the player is made from a thread of this module.
+"""The music player, over D-Bus (MPRIS): what is playing, the controls, and starting a song from a list.
+Nothing here blocks the drawing loop: every call to the player is made from a thread of this module.
+"""
+
 import queue
 import threading
 import time
@@ -236,7 +238,8 @@ class Player:
         threading.Thread(target=run, daemon=True).start()
 
     def open(self, svc, me, tid, context, following):
-        # Spotify ignores the first OpenUri for a track in a context and obeys the second, if it comes 0.7 s later or more.
+        # Spotify ignores the first OpenUri for a track in a context and obeys the second,
+        # if it comes 0.7 s later or more.
         right = self.same(tid) if tid else set()
 
         def current():

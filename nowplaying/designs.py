@@ -1,10 +1,10 @@
-# Colours, the pill bars and the visualiser designs. Catppuccin Mocha.
+"""The pill bars and the spectrum designs."""
+
 from collections import deque
 
 from .common import load_text
+from .theme import mix, theme
 
-MAUVE, LAV, BLUE, GREEN = (203, 166, 247), (180, 190, 254), (137, 180, 250), (166, 227, 161)
-TEXT, DIM, EMPTY, PEACH = (205, 214, 244), (108, 112, 134), (69, 71, 90), (250, 179, 135)
 R, B = "\x1b[0m", "\x1b[1m"
 
 
@@ -13,16 +13,15 @@ def fg(c):
 
 
 # The track info: grey dividers, a label column, pill bars.
-LINE = (108, 112, 134)
 KEYW, PILLS = 10, 32
 
 
 def blocks(n, total, on):
-    return fg(on) + "■" * n + fg(EMPTY) + "□" * (total - n) + R
+    return fg(on) + "■" * n + fg(theme.off) + "□" * (total - n) + R
 
 
 def key(name):
-    return fg(MAUVE) + name.ljust(KEYW) + R
+    return fg(theme.accent) + name.ljust(KEYW) + R
 
 
 # ---- band designs: v or \\ cycles forward, | back. All fill the same band (2*half rows x chars cols). ----
@@ -38,23 +37,10 @@ def col_grad(chars, st):
     return st["cg"][1]
 
 
-GRAD = [
-    (148, 226, 213),
-    (137, 220, 235),
-    (116, 199, 236),
-    (137, 180, 250),
-    (203, 166, 247),
-    (245, 194, 231),
-    (235, 160, 172),
-    (243, 139, 168),
-]  # as in catppuccin/cava
-
-
 def wavegrad(t):
-    t *= len(GRAD) - 1
-    i = min(int(t), len(GRAD) - 2)
-    u = t - i
-    return tuple(round(a + (b - a) * u) for a, b in zip(GRAD[i], GRAD[i + 1]))
+    t *= len(theme.grad) - 1
+    i = min(int(t), len(theme.grad) - 2)
+    return mix(theme.grad[i], theme.grad[i + 1], t - i)
 
 
 FILL = [
@@ -93,7 +79,7 @@ def d_wave(top, bot, half, chars, st):  # the original: mirrored, coloured by he
 def d_led(top, bot, half, chars, st):  # segmented meter, same pills as the Time bar
     H = 2 * half
     lv = levels(H)
-    off = fg(EMPTY) + "·"
+    off = fg(theme.off) + "·"
     out = []
     for row in range(H):
         need = H - row
@@ -176,10 +162,6 @@ def lat_rgb(chars, st):  # raw gradient colours, for blending
     return st["cgr"][1]
 
 
-def mix(a, b, u):
-    return tuple(round(x + (y - x) * u) for x, y in zip(a, b))
-
-
 def lattice_fill(lx, ly):  # '●─' path over a dot grid, nodes under the path lit by height
     def draw(top, bot, half, chars, st):
         H = 2 * half
@@ -192,7 +174,7 @@ def lattice_fill(lx, ly):  # '●─' path over a dot grid, nodes under the path
                 tag[r][j * lx] = 1
         lat_walk(lv_, H, chars, lx, ly, cell, tag)
         cg = col_grad(chars, st)
-        dim = fg(EMPTY)
+        dim = fg(theme.off)
         lv = levels(H)
         return lat_paint(cell, tag, lambda t, r, c: dim if t is None else cg[c] if t == 0 else lv[H - 1 - r])
 
@@ -222,9 +204,12 @@ def lattice_trail(lx, ly):  # '●─' path over a dot grid, the last few paths 
         lat_walk(lat_levels(top, NR, NC), H, chars, lx, ly, cell, tag, t=0)
         if st.get("tc", (0,))[0] != chars:
             rgb = lat_rgb(chars, st)
-            st["tc"] = (chars, [[fg(mix(c, EMPTY, a / (TRAIL + 1))) for c in rgb] for a in range(TRAIL + 1)])
+            st["tc"] = (
+                chars,
+                [[fg(mix(c, theme.off, a / (TRAIL + 1))) for c in rgb] for a in range(TRAIL + 1)],
+            )
         tc = st["tc"][1]
-        dim = fg(EMPTY)
+        dim = fg(theme.off)
         return lat_paint(cell, tag, lambda t, r, c: dim if t is None else tc[t][c])
 
     return dict(

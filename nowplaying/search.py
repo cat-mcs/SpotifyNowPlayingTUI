@@ -1,4 +1,5 @@
-# Your library and every other song the Spotify app has stored, as saved by spotify_db.py; and the search over it.
+"""Your library and every other song the Spotify app has stored, as saved by spotify_db.py; and the search over it."""
+
 import difflib
 import json
 import os
@@ -17,22 +18,16 @@ class Local:
     """Shows the last saved copy at once, then a fresh one; looks for changes now and then."""
 
     def __init__(self):
-        self.rows, self.lists, self.names = (
-            [],
-            {},
-            {},
-        )  # sidebar rows; uri -> (name, ids); id -> [title, artists, ms]
-        self.albums, self.isrc, self.by_name = (
-            {},
-            {},
-            {},
-        )  # id -> album id; isrc -> ids; (title, artist) -> ids
-        self.gone, self.copies, self.mine = (
-            set(),
-            {},
-            set(),
-        )  # can't be played here; song -> copy played instead; in your lists
-        self.artists, self.releases, self.index = {}, {}, []  # for the search, see take()
+        self.rows = []  # the sidebar: playlists and folders
+        self.lists = {}  # playlist uri -> (name, track ids)
+        self.names = {}  # track id -> [title, artists, ms]
+        self.albums = {}  # track id -> album id
+        self.isrc = {}  # recording code -> track ids
+        self.by_name = {}  # (title, artist) -> track ids
+        self.gone = set()  # tracks that can't be played here
+        self.copies = {}  # track id -> the copy Spotify plays instead
+        self.mine = set()  # tracks in your playlists
+        self.artists, self.releases, self.index = {}, {}, []  # for the search, see take_tracks()
         self.version = 0
         self.state = "reading"
         self.read = -1e9

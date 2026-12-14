@@ -1,4 +1,5 @@
-# Just enough protobuf to read the records Spotify stores: every field comes back as (number, value).
+"""Just enough protobuf to read the records Spotify stores: every field comes back as (number, value)."""
+
 B62 = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 

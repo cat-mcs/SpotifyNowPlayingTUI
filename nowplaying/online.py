@@ -1,9 +1,11 @@
-# Searching and browsing all music for nowplaying, without playing anything and without a login.
-# Everything listed here exists on Spotify, can be played in your country, and carries Spotify's own id:
-#   - artists and albums come from the data inside the public open.spotify.com pages
-#   - Spotify has no public search, so Deezer's is asked what a query means; each answer is then looked up on Spotify,
-#     and left out if it isn't there
-#   - an artist the Spotify app has never stored is matched through MusicBrainz, which links the same artist on both
+"""Searching and browsing all music for nowplaying, without playing anything and without a login.
+Everything listed here exists on Spotify, can be played in your country, and carries Spotify's own id:
+  - artists and albums come from the data inside the public open.spotify.com pages
+  - Spotify has no public search, so Deezer's is asked what a query means; each answer is then looked up on Spotify,
+    and left out if it isn't there
+  - an artist the Spotify app has never stored is matched through MusicBrainz, which links the same artist on both
+"""
+
 import base64
 import json
 import re
@@ -48,8 +50,8 @@ class Web:
         self.lib = lib
         self.store = {}
         self.version = 0
-        self.people = {}
-        self.ids = {}  # artist id -> artist_data; norm(name) -> artist id
+        self.people = {}  # artist id -> artist_data()
+        self.ids = {}  # norm(name) -> artist id
         self.pool = ThreadPoolExecutor(6)
         self.asked = 0.0
 

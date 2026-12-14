@@ -1,3 +1,5 @@
+"""Entry point: checks the one hard requirement, then starts the app."""
+
 import sys
 
 NO_GI = """nowplaying needs PyGObject to talk to your music player. Install it with your package manager:

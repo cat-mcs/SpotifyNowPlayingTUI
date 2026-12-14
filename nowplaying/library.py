@@ -1,8 +1,10 @@
-# Track-list pane for nowplaying: what Spotify is playing from (playlist / album / artist), pick a song to play.
-# No login or API key. Sources:
-#   - Spotify's own context_player_state_restore file: the context URI and its track ids, in order (undocumented)
-#   - the app's local database, through spotify_db.py: your playlists and folders, Liked Songs, titles of known tracks
-#   - the public open.spotify.com pages: titles, lengths, the album and artist of a track
+"""Track-list pane for nowplaying: what Spotify is playing from (playlist / album / artist), pick a song to play.
+No login or API key. Sources:
+  - Spotify's own context_player_state_restore file: the context URI and its track ids, in order (undocumented)
+  - the app's local database, through spotify_db.py: your playlists and folders, Liked Songs, titles of known tracks
+  - the public open.spotify.com pages: titles, lengths, the album and artist of a track
+"""
+
 import glob
 import json
 import os
@@ -66,6 +68,9 @@ def entity(kind, id_):
     return json.loads(m[1])["props"]["pageProps"]["state"]["data"]["entity"]
 
 
+PLAYING = {True: "󰐊", False: "󰏤"}  # the icon beside the current song
+
+
 class Library:
     """Background worker. `views` is what the pane can show; `names` maps track id -> [title, artist, ms]."""
 
@@ -74,12 +79,12 @@ class Library:
         self.own = {}  # own: titles looked up on the web
         self.views, self.names, self.version = [], ChainMap(self.own, self.local.names), 0
         self.ctx = None  # uri Spotify is playing from
-        self.hint = self.disk = None  # what we just started; what the state file says
-        self.expect = None
+        self.hint = self.disk = None  # hint: what we just started, disk: what the state file says
+        self.expect = None  # an album being loaded
         self.note = ""
-        self.since = time.monotonic()  # a search or album being loaded; last song change
-        self.track = None
-        self.want = []  # current track id; ids on screen that still need a title
+        self.since = time.monotonic()  # the last song change
+        self.track = None  # id of the current song
+        self.want = []  # ids on screen that still need a title
         self.lists, self.links, self.failed = {}, {}, {}
         self.wake = threading.Event()
         self.blocked = set()  # like local.gone, but learned from the web
@@ -251,7 +256,7 @@ class Library:
                     last = key
                 self.titles()
             except Exception:
-                pass  # never let a surprise in someone else's format kill the pane
+                pass  # undocumented formats can change: keep the pane alive
 
     def refresh(self, tid, ctx, late=True):
         views = []
@@ -959,10 +964,6 @@ class Pane:
         )
 
     def draw_main(self, w, C, playing):
-        names = self.lib.names
-        R = C["R"]
-        icon = "󰐊" if playing else "󰏤"
-        sel = C["sel"] if self.focus == "main" else C["sel2"]
         if self.mode == "queue" and not self.queue.items:
             self.show("now")
             self.point()  # the last one has started
@@ -994,145 +995,109 @@ class Pane:
         hit = self.cache.get("main")
         if hit and hit[0] == key and hit[1] == (self.sel, self.top):
             return hit[2]
-        if self.mode == "search":
-            rows = self.results()
-            page = self.trail[-1] if self.trail else None
-            if self.sel == 0 and rows and rows[0]["kind"] == "head":
-                self.sel = 1
-            self.sel, self.top = self.scrolled(self.sel, self.top, len(rows))
-            if self.sel == 1 and self.h > 1 and rows[0]["kind"] == "head":
-                self.top = 0
-            n = sum(e["kind"] not in ("online", "head") for e in rows)
-            if page:
-                out = [self.title_line("main", "‹ " + page[1], "  %d" % n if n else "", w, C)]
-            else:
-                out = [
-                    self.title_line(
-                        "main",
-                        "search  " + self.query + ("▏" if self.typing == "search" else ""),
-                        "  %d found" % n if rows else "",
-                        w,
-                        C,
-                    )
-                ]
-            album = page and page[0].get("artist") is not None
-            for j, e in enumerate(rows[self.top : self.top + self.h]):
-                bg = sel if self.top + j == self.sel else ""
-                if e["kind"] == "track":
-                    out.append(
-                        self.song(
-                            w,
-                            C,
-                            icon if self.playing(e["id"]) else " ",
-                            names.get(e["id"]),
-                            self.playing(e["id"]),
-                            bg,
-                            True,
-                            e["id"],
-                        )
-                    )
-                elif e["kind"] == "playlist":
-                    out.append(
-                        bg + C["lav"] + cell("≡  " + e["name"], w - 12) + C["dim"] + "    playlist" + R
-                    )
-                elif e["kind"] == "song":
-                    on = self.cur is not None and (
-                        (e["tid"] and self.playing(e["tid"]))
-                        or (bool(self.title) and e["name"] == self.title)
-                    )
-                    out.append(
-                        self.song(
-                            w,
-                            C,
-                            icon + (" " if album else "")
-                            if on
-                            else str(self.top + j + 1).rjust(2)
-                            if album
-                            else " ",
-                            (e["name"], e["artist"], e["ms"]),
-                            on,
-                            bg,
-                            True,
-                            e["tid"],
-                        )
-                    )
-                elif e["kind"] == "head":
-                    out.append(C["dim"] + cell(e["name"], w) + R)
-                elif e["kind"] == "artist":
-                    out.append(
-                        bg
-                        + C["text"]
-                        + cell("   " + e["name"], w - 13)
-                        + C["dim"]
-                        + to(self.x0 + w - 13)
-                        + e["info"].rjust(13)
-                        + R
-                    )
-                elif e["kind"] == "album":
-                    who = e["artist"] if not page or page[0].get("name") is None else ""
-                    right = e["year"] or ""
-                    aw = (w - 13) * 2 // 5 if who and w >= 44 else 0
-                    out.append(
-                        bg
-                        + C["text"]
-                        + cell("   " + e["name"], w - 7 - aw)
-                        + C["lav"]
-                        + to(self.x0 + w - 7 - aw)
-                        + cell(who, aw)
-                        + C["dim"]
-                        + to(self.x0 + w - 7)
-                        + right.rjust(7)
-                        + R
-                    )
-                else:
-                    out.append(bg + C["lav"] + cell("↗  " + e["name"], w) + R)
-            if not rows:
-                out.append(
-                    C["dim"]
-                    + cell(page[0]["note"] if page else "type a song, artist, album or playlist", w)
-                    + R
-                )
-        else:
-            v = self.view()
-            if not v:
-                out = [
-                    self.title_line("main", "playing now", "", w, C),
-                    C["dim"] + cell(self.lib.note or "Finding the track list…", w) + R,
-                ]
-            else:
-                self.rows = self.visible(v)
-                now = self.playing_row(v)
-                ids = v["ids"]
-                if idle and now is not None:
-                    self.sel = now
-                    self.top = now - self.h // 2
-                self.sel, self.top = self.scrolled(self.sel, self.top, len(self.rows))
-                shown = self.rows[self.top : self.top + self.h]
-                self.lib.need(ids if self.filter else [ids[i] for i in shown])  # filtering needs every title
-                count = "  top tracks" if v["kind"] == "artist" else "  %d tracks" % len(ids)
-                name = v["name"] if v["kind"] == "playlist" else v["kind"] + "  " + v["name"]
-                if self.filter or self.typing == "main":
-                    name = "/" + self.filter + ("▏" if self.typing == "main" else "")
-                    count = "  %d found" % len(self.rows)
-                out = [self.title_line("main", name, count, w, C)]
-                num = len(str(len(ids)))
-                for j, i in enumerate(shown):
-                    on = i == now
-                    out.append(
-                        self.song(
-                            w,
-                            C,
-                            cell(icon, num) if on else str(i + 1).rjust(num),
-                            names.get(ids[i]),
-                            on,
-                            sel if self.top + j == self.sel else "",
-                            v["kind"] != "album",
-                            ids[i],
-                        )
-                    )
+        out = (
+            self.draw_search(w, C, playing)
+            if self.mode == "search"
+            else self.draw_tracks(w, C, playing, idle)
+        )
         out = (out + [" " * w] * self.h)[: self.h + 1]
         self.cache["main"] = key, (self.sel, self.top), out
         return out
+
+    def selection(self, C, row):  # background of a row in the right column
+        if row != self.sel:
+            return ""
+        return C["sel"] if self.focus == "main" else C["sel2"]
+
+    def draw_tracks(self, w, C, playing, idle):  # a playlist, an album or the queue
+        v = self.view()
+        if not v:
+            note = self.lib.note or "Finding the track list…"
+            return [self.title_line("main", "playing now", "", w, C), C["dim"] + cell(note, w) + C["R"]]
+        self.rows = self.visible(v)
+        now = self.playing_row(v)
+        ids = v["ids"]
+        if idle and now is not None:
+            self.sel = now
+            self.top = now - self.h // 2
+        self.sel, self.top = self.scrolled(self.sel, self.top, len(self.rows))
+        shown = self.rows[self.top : self.top + self.h]
+        self.lib.need(ids if self.filter else [ids[i] for i in shown])  # filtering needs every title
+        if self.filter or self.typing == "main":
+            name = "/" + self.filter + ("▏" if self.typing == "main" else "")
+            count = "  %d found" % len(self.rows)
+        else:
+            name = v["name"] if v["kind"] == "playlist" else v["kind"] + "  " + v["name"]
+            count = "  top tracks" if v["kind"] == "artist" else "  %d tracks" % len(ids)
+        out = [self.title_line("main", name, count, w, C)]
+        digits = len(str(len(ids)))
+        for row, i in enumerate(shown, self.top):
+            on = i == now
+            lead = cell(PLAYING[playing], digits) if on else str(i + 1).rjust(digits)
+            track = self.lib.names.get(ids[i])
+            out.append(self.song(w, C, lead, track, on, self.selection(C, row), v["kind"] != "album", ids[i]))
+        return out
+
+    def draw_search(self, w, C, playing):  # results from the library, or an online page
+        rows = self.results()
+        page, title = self.trail[-1][:2] if self.trail else (None, "")
+        headed = bool(rows) and rows[0]["kind"] == "head"
+        if self.sel == 0 and headed:
+            self.sel = 1
+        self.sel, self.top = self.scrolled(self.sel, self.top, len(rows))
+        if self.sel == 1 and self.h > 1 and headed:
+            self.top = 0
+        n = sum(e["kind"] not in ("online", "head") for e in rows)
+        if page:
+            out = [self.title_line("main", "‹ " + title, "  %d" % n if n else "", w, C)]
+        else:
+            name = "search  " + self.query + ("▏" if self.typing == "search" else "")
+            out = [self.title_line("main", name, "  %d found" % n if rows else "", w, C)]
+        if not rows:
+            note = page["note"] if page else "type a song, artist, album or playlist"
+            return out + [C["dim"] + cell(note, w) + C["R"]]
+        for row, e in enumerate(rows[self.top : self.top + self.h], self.top):
+            out.append(self.result_row(e, row, page, w, C, playing))
+        return out
+
+    def result_row(self, e, row, page, w, C, playing):
+        kind, bg, R = e["kind"], self.selection(C, row), C["R"]
+        if kind == "head":
+            return C["dim"] + cell(e["name"], w) + R
+        if kind == "track":  # a song from the library
+            on = self.playing(e["id"])
+            lead = PLAYING[playing] if on else " "
+            return self.song(w, C, lead, self.lib.names.get(e["id"]), on, bg, True, e["id"])
+        if kind == "song":  # an online one, numbered if this is an album
+            on = self.cur is not None and (
+                self.playing(e["tid"]) or (bool(self.title) and e["name"] == self.title)
+            )
+            lead = PLAYING[playing] if on else " "
+            if page and page.get("artist") is not None:
+                lead = PLAYING[playing] + " " if on else str(row + 1).rjust(2)
+            return self.song(w, C, lead, (e["name"], e["artist"], e["ms"]), on, bg, True, e["tid"])
+        if kind == "playlist":
+            return bg + C["lav"] + cell("≡  " + e["name"], w - 12) + C["dim"] + "    playlist" + R
+        if kind == "artist":
+            info = to(self.x0 + w - 13) + e["info"].rjust(13)
+            return bg + C["text"] + cell("   " + e["name"], w - 13) + C["dim"] + info + R
+        if kind == "album":
+            who = e["artist"] if not page or page.get("name") is None else ""
+            aw = (w - 13) * 2 // 5 if who and w >= 44 else 0
+            end = self.x0 + w - 7
+            name = C["text"] + cell("   " + e["name"], w - 7 - aw)
+            return (
+                bg
+                + name
+                + C["lav"]
+                + to(end - aw)
+                + cell(who, aw)
+                + C["dim"]
+                + to(end)
+                + e["year"].rjust(7)
+                + R
+            )
+        return bg + C["lav"] + cell("↗  " + e["name"], w) + R  # the offer to search online
 
     def hints(self):
         if time.monotonic() < self.notice[1]:

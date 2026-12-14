@@ -1,6 +1,8 @@
-# The queue. Spotify's local controls have no "add to queue", so nowplaying keeps its own: just before a song ends it
-# starts the next one in the queue, and after the last one it goes back to the playlist, where that was left.
-# It only works while nowplaying is open, and Spotify's own queue screen does not show it.
+"""The queue. Spotify's local controls have no "add to queue", so nowplaying keeps its own: just before a song ends it
+starts the next one in the queue, and after the last one it goes back to the playlist, where that was left.
+It only works while nowplaying is open, and Spotify's own queue screen does not show it.
+"""
+
 import random
 import time
 
@@ -12,12 +14,12 @@ class UpNext:
         self.play, self.lib = play, lib  # play(track id, context uri, False)
         self.items = []
         self.version = 0  # items: dict(tid, uri, name)
-        self.mine = set()
-        self.resume = None  # ids of the queued song that's on; (context, ids, song) to go back to
+        self.mine = set()  # ids of the queued song that is on
+        self.resume = None  # (context, ids, song) to go back to
         self.moved = -99.0  # when we last changed the song
         self.song = None
         self.left = 1e9
-        self.done = None  # as of the last tick; the song already dealt with
+        self.done = None  # the song already dealt with
         self.shuffle = self.wrap = False
 
     def place(self, tid):

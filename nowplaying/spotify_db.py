@@ -1,6 +1,9 @@
-# Reads the Spotify app's own local database (never writes to it) and saves what nowplaying's library needs:
-# playlists in sidebar order with folders, Liked Songs, and title / artist / length / album of every track it knows.
-# Only library records are read: no login or token. It runs as a separate process (python -m nowplaying.spotify_db), so the pane never stalls.
+"""Reads the Spotify app's own local database (never writes to it) and saves what nowplaying's library needs:
+playlists in sidebar order with folders, Liked Songs, and title / artist / length / album of every track it knows.
+Only library records are read: no login or token.
+It runs as a separate process (python -m nowplaying.spotify_db), so the pane never stalls.
+"""
+
 import glob
 import hashlib
 import json
@@ -166,10 +169,11 @@ def words(*parts):
     return "|".join(" %s " % fold(p) for p in parts)  # ' title | artists | album '
 
 
-def track(
-    v,
-):  # spotify.metadata.Track -> [title, artists, ms, album id, album, isrc, first artist, its id, copy, popularity, search text, other artists {name: id}]
-    # copy: '' = plays as it is, an id = Spotify plays that copy of the song instead, 'none' = not available in your country
+def track(v):
+    """A spotify.metadata.Track record as [title, artists, ms, album id, album, isrc, first artist, its id, copy,
+    popularity, search text, {other artist: id}].
+
+    copy: "" = plays as it is, an id = Spotify plays that copy of the song instead, "none" = not available here."""
     f = fields(get(fields(get(fields(v), 2)), 2))
     al = fields(get(f, 3))
     gid = get(al, 1)
@@ -284,7 +288,8 @@ def build(db):  # -> sidebar rows, tracks
     return rows, tracks
 
 
-# The result, library.jsonl: a line with the playlists, then the tracks, 500 to a line. The stamp says what it was made from.
+# The result, library.jsonl: a line with the playlists, then the tracks, 500 to a line.
+# library.stamp says what it was made from.
 FORMAT = 4  # raise when the saved records change
 FULL = 15 * 60  # seconds; in between, new songs in playlists are enough reason to read it all
 

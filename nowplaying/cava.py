@@ -1,4 +1,5 @@
-# The spectrum's data: runs cava (https://github.com/karlstav/cava) and keeps it running.
+"""The spectrum's data: runs cava (https://github.com/karlstav/cava) and keeps it running."""
+
 import os
 import shutil
 import subprocess

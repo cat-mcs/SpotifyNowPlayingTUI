@@ -108,7 +108,7 @@ class Player:
         try:
             backend.listen(self.poke.set)
         except Exception:
-            pass  # the once-a-second look still works
+            debug("listening to the player")  # the once-a-second look still works
 
     def watch(self):
         while True:

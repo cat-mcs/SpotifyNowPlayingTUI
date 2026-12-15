@@ -53,7 +53,7 @@ cd SpotifyNowPlayingTUI
 ./install.sh
 ```
 
-This installs for your user only, into `~/.local`. Run it again after `git pull` to update; `./install.sh --remove` uninstalls. To use pipx instead: `pipx install --system-site-packages .`, so that it finds your distribution's PyGObject.
+This installs for your user only, into `~/.local`. Run it again after `git pull` to update; `./install.sh --remove` uninstalls. To use pipx instead: `pipx install --system-site-packages .` (on Linux, the flag lets it find your distribution's PyGObject).
 
 The command is `nowplaying`. If something is missing, `nowplaying --check` shows what was found. The library needs a window of at least 100 columns or 30 rows.
 

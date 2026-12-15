@@ -246,11 +246,11 @@ TOKEN = re.compile(
     r"\x1b\[<(\d+);(\d+);(\d+)([Mm])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]|\x1bO.|[\s\S]"
 )
 # The keyboard protocol of kitty, Ghostty, WezTerm, foot and others, asked for on starting: without it they
-# send shift+enter as a plain enter. It also sends esc and ctrl+c as escape codes: ctrl+c then raises no
-# signal, so read_keys() stops the program itself.
+# send shift+enter as a plain enter. It also sends esc, ctrl+c and ctrl+z as escape codes: those then raise no
+# signal, so read_keys() stops the program itself, and suspends it.
 PROTOCOL_ON, PROTOCOL_OFF = "\x1b[>1u", "\x1b[<u"
 CSI_U = re.compile(r"\x1b\[(\d+);(\d+)u")
-CTRL_C = "\x1b[99;5u"
+CTRL_C, CTRL_Z = "\x1b[99;5u", "\x1b[122;5u"
 
 
 def unlocked(s):  # caps lock and num lock taken out of a protocol key
@@ -269,6 +269,8 @@ def read_keys(fd):  # names, characters, or ('mouse', button, col, row)
                 yield "mouse", int(m[1]), int(m[2]), int(m[3])
         elif s == CTRL_C:
             raise KeyboardInterrupt
+        elif s == CTRL_Z:
+            yield "suspend"
         elif s in KEYS:
             yield KEYS[s]
         elif len(m[0]) == 1:
@@ -362,6 +364,9 @@ class App:
 
     def on_key(self, k):
         pane, player, boxed = self.pane, self.player, self.lay.box
+        if k == "suspend":  # ctrl+z, from a terminal with the keyboard protocol
+            os.kill(os.getpid(), signal.SIGTSTP)  # to suspend(), as from any other terminal
+            return
         if not (boxed and pane.typing) and (k == "0" or (k in ("1", "2", "3") and not self.show)):
             self.show = k != "0" or not self.show
             self.dirty = True

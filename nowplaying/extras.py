@@ -245,6 +245,7 @@ class Cover:
             try:
                 px = im.pixels(c, r * 2)
             except Exception:
+                debug("cover blocks")
                 return [" " * cols] * rows
             left = (cols - c) // 2
             pad = " " * left

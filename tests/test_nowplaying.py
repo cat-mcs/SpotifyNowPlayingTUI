@@ -422,6 +422,8 @@ class Parts(unittest.TestCase):
         self.assertEqual(keys("\x1b[13;2u\x1b[13;66u\x1b[27;2;13~\r"), ["queue", "queue", "queue", "enter"])
         self.assertEqual(keys("\x1b[27u\x1b[27;65ua"), ["esc", "esc", "a"])
         self.assertEqual(keys("\x1b[1;2A\x1b[97;3u"), [])  # keys nowplaying doesn't use
+        # ctrl+z, also with caps lock on
+        self.assertEqual(keys("\x1b[122;5u\x1b[122;69u"), ["suspend", "suspend"])
         for ctrl_c in ("\x1b[99;5u", "\x1b[99;69u"):
             with self.assertRaises(KeyboardInterrupt):
                 keys(ctrl_c)

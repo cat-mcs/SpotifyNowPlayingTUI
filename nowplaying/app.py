@@ -31,7 +31,7 @@ from .designs import (
 from .extras import Cover, Lyrics, cell_size
 from .library import Pane
 from .player import Clock, Player, is_spotify, pick, playing_id
-from .theme import blend, detect, recall, theme, tint
+from .theme import blend, detect, glow, mix, recall, theme, tint
 
 
 def colours():  # the escape codes the library and the lyrics are drawn with
@@ -193,14 +193,21 @@ class Screen:
         self.last.clear()
         sys.stdout.write("\x1b[2J")  # goes out together with the next draw
 
-    def draw(self, lines, lay, library):
+    def draw(self, lines, lay, library, paint=None):  # paint: {row: colour} for the background of those rows
         buf = []
         for i in range(lay.full if lay.side else lay.rows):
             l = "  " + lines[i] if i < len(lines) and lines[i] else ""
-            if self.last.get(i) == l:
+            bg = paint.get(i) if paint else None
+            if self.last.get(i) == (l, bg):
                 continue
-            self.last[i] = l  # beside the library, pad with spaces: erasing would go to the window's edge
+            self.last[i] = (
+                l,
+                bg,
+            )  # beside the library, pad with spaces: erasing would go to the window's edge
             end = " " * max(0, lay.box[0] - 2 - width(ANSI.sub("", l))) if lay.side else "\x1b[K"
+            if bg:  # every reset in the row sets it again
+                code = "\x1b[48;2;%d;%d;%dm" % bg
+                l, end = code + l.replace(R, R + code), end + R
             buf.append("\x1b[%d;1H%s%s" % (i + 1, l, end))
         for i, l in enumerate(library or []):
             if self.last.get(("list", i)) == l:
@@ -260,6 +267,9 @@ def read_keys(fd):  # names, characters, or ('mouse', button, col, row)
 # alternate screen, no cursor, no line wrap, mouse reports; and back
 SCREEN_ON = "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h"
 SCREEN_OFF = R + "\x1b[?7h\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l"
+# the terminal's own background: set it, and back to the terminal's setting
+SET_BG, RESET_BG = "\x1b]11;rgb:%02x/%02x/%02x\x1b\\", "\x1b]111\x1b\\"
+TINTS = "cover", "glow", "off"  # what c goes through: the cover's hue, also on the background, none
 
 
 class App:
@@ -282,9 +292,9 @@ class App:
             self.pane.refused,
         )
         self.design, self.view, self.show = saved_design(), saved_view(), True
-        self.tinting = load_text("tint") != "off"  # colours from the cover; c switches it
+        self.tinting = {"off": "off", "glow": "glow"}.get(load_text("tint"), "cover")  # one of TINTS
         self.wanted = self.fade = self.shown = None  # see follow_cover()
-        self.fading = False
+        self.fading = self.painted = False  # painted: the terminal's background is ours
         self.dirty = True  # the layout must be worked out again
         self.quit = False
         self.cava = None
@@ -362,9 +372,11 @@ class App:
             self.set_view("wave")
         elif k == "y":
             self.set_view("wave" if self.view == "lyrics" else "lyrics")  # again: back to the spectrum
-        elif k == "c":
-            self.tinting = not self.tinting
-            save_text("tint", "on" if self.tinting else "off")
+        elif k == "c":  # the background only where the terminal said what it was, so it can be put back
+            modes = [t for t in TINTS if t != "glow" or theme.from_terminal]
+            now = self.tinting if self.tinting in modes else "cover"  # a glow it can't show is shown as cover
+            self.tinting = modes[(modes.index(now) + 1) % len(modes)]
+            save_text("tint", self.tinting)
         elif k in (",", ".", "<", ">", "+", "=", "-", "z", "r"):
             player.adjust(k)
         elif k == "n" and pane.queue.skip():
@@ -385,11 +397,12 @@ class App:
         return self.lyrics.draw(lay.chars, n, self.colours, secs)
 
     def follow_cover(self, url):  # the theme, tinted by the playing song's cover, fading to each new one
-        key = (url if self.tinting else None, id(theme.base))
+        mode = "cover" if self.tinting == "glow" and not theme.from_terminal else self.tinting
+        key = (url if mode != "off" else None, mode, id(theme.base))
         if key != self.wanted:
             known, found = self.cover.tint(key[0]) if key[0] else (True, [])
             if known:  # else keep the colours of the last cover while this one loads
-                want = tint(theme.base, found)
+                want = (glow if mode == "glow" else tint)(theme.base, found)
                 self.wanted = key
                 self.fade = (self.shown or theme.base, want, time.monotonic())
         if not self.fade:
@@ -405,6 +418,22 @@ class App:
             for k in ("cg", "cgr", "tc"):  # the spectrum's colours, kept by its designs
                 self.memo.pop(k, None)
             self.pane.cache.clear()
+            if shown["bg"] != theme.base["bg"]:  # glow: the whole window's background follows the cover
+                sys.stdout.write(SET_BG % shown["bg"])
+                self.painted = True
+            elif self.painted:
+                self.unpaint()
+
+    def unpaint(self):  # the terminal's background as it was
+        if self.painted:
+            sys.stdout.write(RESET_BG)
+            self.painted = False
+
+    def glow_rows(self):  # glow: {row: background}, the cover's colour fading out down the song's details
+        top = self.shown and self.shown.get("glow")
+        if not top or top == self.shown["bg"]:
+            return None
+        return {i: mix(top, self.shown["bg"], i / self.lay.head) for i in range(self.lay.head)}
 
     def draw(self):
         lay = self.lay
@@ -450,7 +479,7 @@ class App:
             library = self.pane.draw(
                 lay.box[2], lay.box[3], self.colours, p.get("PlaybackStatus") == "Playing", lay.box[0]
             )
-        self.screen.draw(lines + ["", keys], lay, library)
+        self.screen.draw(lines + ["", keys], lay, library, self.glow_rows())
         if lay.art and self.cover.sharp:
             self.cover.sync(m.get("mpris:artUrl"), 3 + lay.text + 2, 2, lay.art, lay.head - 1)
 
@@ -510,6 +539,7 @@ class App:
         try:  # fails harmlessly if the window is already gone
             termios.tcsetattr(self.fd, termios.TCSADRAIN, self.old)
             self.cover.clear()
+            self.unpaint()
             sys.stdout.write(SCREEN_OFF)
             sys.stdout.flush()
         except (OSError, termios.error):
@@ -527,6 +557,7 @@ class App:
         except (OSError, termios.error):
             pass
         self.dirty = True  # draw it all again
+        self.shown = None  # and send the colours again, the background among them
 
 
 def once(what):  # one line for fastfetch: 'track' or 'bar'. Empty if nothing is playing.

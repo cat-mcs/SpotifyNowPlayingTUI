@@ -1,7 +1,7 @@
 """Colours: those of the terminal it runs in. The terminal is asked for its background, text and 16 colours, and
 everything else (greys, highlights, the spectrum's gradient) is worked out from them. NOWPLAYING_THEME overrides it.
 While a song plays, the main hue of its cover tints them (tint()): the hue is the cover's, the lightness and
-saturation stay the theme's, so it still looks like the theme.
+saturation stay the theme's, so it still looks like the theme. glow() also shifts the background towards the cover.
 """
 
 import colorsys
@@ -41,6 +41,8 @@ class Theme:
     """accent: titles and labels, second: artists, dim: side notes and lines, off: empty bars,
     sel / sel2: the selected row in the column in use / the other one, grad: the spectrum, low to high."""
 
+    from_terminal = False  # the colours are the terminal's own answer, so its background is known
+
     def __init__(self):
         self.use(catppuccin("mocha"))
 
@@ -73,9 +75,13 @@ def contrast(a, b):  # 1 = the same, 21 = black on white (WCAG)
 
 
 def readable(colour, bg, text, least):  # shifted towards the text colour until it can be read
+    return readable_on(colour, (bg,), text, least)
+
+
+def readable_on(colour, bgs, text, least):  # the same, on each of these backgrounds
     for step in range(11):
         c = mix(colour, text, step / 10)
-        if contrast(c, bg) >= least:
+        if all(contrast(c, bg) >= least for bg in bgs):
             return c
     return text
 
@@ -237,11 +243,29 @@ def tint(base, found):  # base: a theme's colours; found: hues() of a cover -> b
     return dict(base, accent=accent, second=second, grad=grad, sel=sel, sel2=sel2)
 
 
+def glow(base, found):  # tint(), on a background shifted towards the cover, with a glow behind the song
+    t = tint(base, found)
+    if not found:
+        return t
+    L, _, _ = lch(base["bg"])
+    dark = L < 0.6
+    bg = from_lch(L, 0.035 if dark else 0.022, found[0][2])  # as light as the theme's: only the hue moves
+    top = mix(bg, from_lch(*found[0]), 0.3 if dark else 0.24)  # the glow's brightest row, at the top
+    text = base["text"]
+    on = lambda c, least: readable_on(c, (bg, top), text, least)  # readable on the glow and below it
+    out = dict(t, bg=bg, glow=top, accent=on(t["accent"], 3), second=on(t["second"], 3))
+    out.update(good=on(t["good"], 3), warn=on(t["warn"], 3), dim=on(mix(bg, text, 0.45), 2.5))
+    out.update(off=mix(bg, text, 0.25), sel2=mix(bg, text, 0.05))
+    out["sel"] = mix(bg, mix(text, out["accent"], 0.35), 0.14)
+    return out
+
+
 def blend(a, b, u):  # part of the way from one set of colours to another, for a fade
     if u >= 1 or len(a["grad"]) != len(b["grad"]):
         return b
     out = {k: mix(a[k], b[k], u) for k in NAMES}
     out["grad"] = [mix(x, y, u) for x, y in zip(a["grad"], b["grad"])]
+    out["glow"] = mix(a.get("glow", a["bg"]), b.get("glow", b["bg"]), u)
     return out
 
 
@@ -305,6 +329,7 @@ def detect(fd):
         if os.environ.get("KONSOLE_VERSION"):
             ansi = konsole_scheme(bg, text)
         colours = derive(bg, text, ansi)
+        theme.from_terminal = True
     theme.use(colours)
     save_text("theme.json", json.dumps(colours))  # for --line, which cannot ask
 

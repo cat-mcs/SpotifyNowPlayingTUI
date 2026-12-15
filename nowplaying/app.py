@@ -15,7 +15,7 @@ import time
 import tty
 
 from . import __version__, cava
-from .common import clean, fit, load_text, mmss, save_text, width
+from .common import MAC, clean, clip, fit, load_text, mmss, save_text, width, wrap
 from .designs import (
     DESIGNS,
     KEYW,
@@ -28,9 +28,9 @@ from .designs import (
     saved_design,
     saved_view,
 )
-from .extras import Cover, Lyrics, cell_size
+from .extras import Cover, Lyrics, cell_size, reader
 from .library import Pane
-from .player import Clock, Player, is_spotify, pick, playing_id
+from .player import Clock, Player, backend, is_spotify, pick, playing_id, problem
 from .theme import blend, detect, recall, theme, tint, tint_background
 
 
@@ -90,20 +90,16 @@ class Layout:
         self.chars = min(256, self.w)
 
 
-def info(svc, p, secs, lay, design, queued=0):  # -> (lines, key hints, {line number: (bar name, its length)})
+def info(svc, p, secs, lay, design, queued=0, spectrum=True):
+    # -> (lines, key hints, {line number: (bar name, its length)})
     w = lay.text
     div = fg(theme.dim) + "─" * lay.w + R
     vw = max(8, w - KEYW)
     if not svc:
-        return (
-            [
-                div,
-                key("Music") + fg(theme.dim) + "Nothing playing" + R,
-                key("") + fg(theme.dim) + "start Spotify and press play" + R,
-            ],
-            "",
-            {},
-        )
+        hint = problem() or "start %s and press play" % ("Spotify or Music" if MAC else "Spotify")
+        lines = [div, key("Music") + fg(theme.dim) + "Nothing playing" + R]
+        lines += [key("") + fg(theme.dim) + part + R for part in wrap(hint, max(8, w - KEYW))[:3]]
+        return lines, "", {}
     m = p["Metadata"]
     status = p.get("PlaybackStatus", "Stopped")
     playing = status == "Playing"
@@ -129,6 +125,18 @@ def info(svc, p, secs, lay, design, queued=0):  # -> (lines, key hints, {line nu
     if lay.head == 4:
         lines = [div, track, by, at]
     else:
+        notes = [svc.split(".")[3]] + [  # what doesn't fit is left out, last first
+            n
+            for n in (
+                "shuffle" if p.get("Shuffle") else "",
+                {"Track": "repeat song", "Playlist": "repeat all"}.get(loop, ""),
+                "%d queued" % queued if queued else "",
+            )
+            if n
+        ]
+        room = max(1, w - KEYW - 2 - len(status))
+        while len(notes) > 1 and len(" · " + " · ".join(notes)) > room:
+            notes.pop()
         lines = [
             div,
             key("Status")
@@ -137,11 +145,7 @@ def info(svc, p, secs, lay, design, queued=0):  # -> (lines, key hints, {line nu
             + status.lower()
             + R
             + fg(theme.dim)
-            + " · "
-            + svc.split(".")[3]
-            + (" · shuffle" if p.get("Shuffle") else "")
-            + {"Track": " · repeat song", "Playlist": " · repeat all"}.get(loop, "")
-            + (" · %d queued" % queued if queued else "")
+            + fit(" · " + " · ".join(notes), room)
             + R,
             track,
             by,
@@ -171,7 +175,9 @@ def info(svc, p, secs, lay, design, queued=0):  # -> (lines, key hints, {line nu
             + on(loop != "None", "r repeat" + {"Track": " song", "Playlist": " all"}.get(loop, ""))
         )
     keys = "󰒮 p   " + ("󰏤" if playing else "󰐊") + " space   󰒭 n" + ("   \\ " + design if design else "")
-    hints = (() if design else ("v spectrum",)) + ("y lyrics", ", . seek", "- = vol", "c colours")
+    hints = ("y lyrics", ", . seek", "- = vol", "c colours")
+    if spectrum and not design:
+        hints = ("v spectrum",) + hints
     for hint in hints:  # as many as fit
         if len(keys) + 3 + len(hint) > lay.w:
             break
@@ -200,7 +206,12 @@ class Screen:
             if self.last.get(i) == l:
                 continue
             self.last[i] = l  # beside the library, pad with spaces: erasing would go to the window's edge
-            end = " " * max(0, lay.box[0] - 2 - width(ANSI.sub("", l))) if lay.side else "\x1b[K"
+            end = "\x1b[K"
+            if lay.side:
+                room, used = lay.box[0] - 2, width(ANSI.sub("", l))
+                if used > room:  # never draw over the library
+                    l, used = clip(l, room) + R, room
+                end = " " * (room - used)
             buf.append("\x1b[%d;1H%s%s" % (i + 1, l, end))
         for i, l in enumerate(library or []):
             if self.last.get(("list", i)) == l:
@@ -234,6 +245,7 @@ KEYS = {
     "\x1b[13;2u": "queue",
     "\x1b[27;2;13~": "queue",  # shift+enter: Konsole, and others
     "\x1b": "esc",
+    "\x1b[27u": "esc",
     "\r": "enter",
     "\n": "enter",
     "\t": "tab",
@@ -243,23 +255,43 @@ KEYS = {
 TOKEN = re.compile(
     r"\x1b\[<(\d+);(\d+);(\d+)([Mm])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]|\x1bO.|[\s\S]"
 )
+# The keyboard protocol of kitty, Ghostty, WezTerm, foot and others, asked for on starting: without it they
+# send shift+enter as a plain enter. It also sends esc, ctrl+c and ctrl+z as escape codes: those then raise no
+# signal, so read_keys() stops the program itself, and suspends it.
+PROTOCOL_ON, PROTOCOL_OFF = "\x1b[>1u", "\x1b[<u"
+CSI_U = re.compile(r"\x1b\[(\d+);(\d+)u")
+CTRL_C, CTRL_Z = "\x1b[99;5u", "\x1b[122;5u"
+
+
+def unlocked(s):  # caps lock and num lock taken out of a protocol key
+    m = CSI_U.fullmatch(s)
+    if not m:
+        return s
+    mods = (int(m[2]) - 1) & ~(64 | 128)
+    return "\x1b[%s;%du" % (m[1], mods + 1) if mods else "\x1b[%su" % m[1]
 
 
 def read_keys(fd):  # names, characters, or ('mouse', button, col, row)
     for m in TOKEN.finditer(os.read(fd, 4096).decode(errors="ignore")):
+        s = unlocked(m[0])
         if m[1]:
             if m[4] == "M":
                 yield "mouse", int(m[1]), int(m[2]), int(m[3])
-        elif m[0] in KEYS:
-            yield KEYS[m[0]]
+        elif s == CTRL_C:
+            raise KeyboardInterrupt
+        elif s == CTRL_Z:
+            yield "suspend"
+        elif s in KEYS:
+            yield KEYS[s]
         elif len(m[0]) == 1:
             yield m[0]
 
 
 # ---- the program ----
-# alternate screen, no cursor, no line wrap, mouse reports; and back
-SCREEN_ON = "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h"
-SCREEN_OFF = R + "\x1b[?7h\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l"
+# alternate screen, no cursor, no line wrap, mouse reports, keyboard protocol; and back. The protocol last:
+# the alternate screen keeps its own, which goes when it does
+SCREEN_ON = "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h" + PROTOCOL_ON
+SCREEN_OFF = R + PROTOCOL_OFF + "\x1b[?7h\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l"
 # the terminal's own background: set it, and back to the terminal's setting
 SET_BG, RESET_BG = "\x1b]11;rgb:%02x/%02x/%02x\x1b\\", "\x1b]111\x1b\\"
 TINTS = "cover", "background", "off"  # what c goes through: the cover's hue, the background's too, none
@@ -350,6 +382,9 @@ class App:
 
     def on_key(self, k):
         pane, player, boxed = self.pane, self.player, self.lay.box
+        if k == "suspend":  # ctrl+z, from a terminal with the keyboard protocol
+            os.kill(os.getpid(), signal.SIGTSTP)  # to suspend(), as from any other terminal
+            return
         if not (boxed and pane.typing) and (k == "0" or (k in ("1", "2", "3") and not self.show)):
             self.show = k != "0" or not self.show
             self.dirty = True
@@ -450,6 +485,7 @@ class App:
             lay,
             DESIGNS[self.design]["name"] if self.band == "wave" else None,
             len(self.pane.queue.items),
+            self.spectrum,
         )
         lines = (head + [""] * lay.head)[: lay.head]
         if lay.art and not self.cover.sharp:  # terminals without pictures: coloured blocks beside the text
@@ -600,25 +636,25 @@ USAGE = """usage: nowplaying [option]
 def check():
     from . import spotify_db
 
-    try:
-        import PIL
-
-        pillow = PIL.__version__
-    except ImportError:
-        pillow = None
     path = spotify_db.database()
     # not the path itself: it has the account's number in it, and this output ends up in bug reports
     db = path and next(
-        (n for part, n in (("/.var/", "Flatpak"), ("/snap/", "Snap")) if part in path), "found"
+        (
+            n
+            for part, n in (("/.var/", "Flatpak"), ("/snap/", "Snap"), ("/Library/", "macOS app"))
+            if part in path
+        ),
+        "found",
     )
     svc = pick()[0]
     rows = (
         ("nowplaying", version(), ""),
-        ("cava", shutil.which("cava"), "no spectrum without it"),
-        ("Pillow", pillow, "no covers without it"),
+        backend.found(),
+        *(() if MAC else (("cava", cava.available(), cava.HINT),)),  # no spectrum on macOS
+        ("covers", reader(), "pip install Pillow, or your package manager's python3-pillow"),
         ("cover pictures", "sharp" if Cover().sharp else "coloured blocks", ""),
         ("Spotify library", db, "install the Spotify app, log in and play something once"),
-        ("player", svc, "nothing is running right now"),
+        ("player", svc and svc.split(".")[3], problem() or "nothing is running right now"),
     )
     for name, found, hint in rows:
         print("%s %-16s %s" % ("ok" if found else "--", name, found or "not found: " + hint))
@@ -626,6 +662,9 @@ def check():
 
 def main(args=None):
     args = sys.argv[1:] if args is None else args
+    if (not args or args[0] == "--line") and not backend.found()[1]:
+        name, _, hint = backend.found()
+        sys.exit("nowplaying needs %s to talk to your music player: %s" % (name, hint))
     if not args:
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             sys.exit("nowplaying: needs a terminal")

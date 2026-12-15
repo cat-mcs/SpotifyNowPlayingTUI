@@ -56,6 +56,39 @@ def read_context(path):  # -> (uri, [track ids], name or '') or None
         return None
 
 
+# Spotify 1.3 (macOS so far) keeps it in list_player_* files instead, which name the list but not its songs:
+# those come from your library or the public page, as for any list.
+STATE_FILES = "context_player_state_restore", "list_player_mft_state", "list_player_play_request"
+
+
+def read_list_player(path):  # -> (uri, [], '') or None
+    try:
+        with open(path, "rb") as f:
+            b = f.read()
+        top = next(v for n, v in fields(b) if n == 1)
+        if path.endswith("play_request"):
+            top = next(v for n, v in fields(top) if n == 1)
+        uri = top.decode()
+        return (uri, [], "") if re.match(r"spotify:[a-z-]+:", uri) else None
+    except (OSError, ValueError, StopIteration, IndexError, AttributeError, TypeError, UnicodeDecodeError):
+        return None
+
+
+def state_file():  # the newest of Spotify's files that say what it plays from
+    files = [f for p in spotify_dirs() for name in STATE_FILES for f in glob.glob(p + "/Users/*/" + name)]
+    stamped = []
+    for f in files:
+        try:
+            stamped.append((os.stat(f).st_mtime_ns, f))
+        except OSError:
+            pass
+    return max(stamped) if stamped else (None, None)
+
+
+def read_state(path):
+    return read_context(path) if path.endswith("context_player_state_restore") else read_list_player(path)
+
+
 # ---- public pages ----
 def get(url):
     return fetch(url).decode(errors="replace")
@@ -223,14 +256,10 @@ class Library:
             self.wake.clear()
             try:
                 self.local.refresh(60)  # playlists changed in Spotify turn up by themselves
-                files = [
-                    f for p in spotify_dirs() for f in glob.glob(p + "/Users/*/context_player_state_restore")
-                ]
-                path = max(files, key=os.path.getmtime) if files else None
-                stamp = path and os.stat(path).st_mtime_ns
+                stamp, path = state_file()
                 if stamp != seen:
                     seen = stamp
-                    disk = (path and read_context(path)) or disk
+                    disk = (path and read_state(path)) or disk
                 tid = self.track
                 ctx = disk
                 self.disk = disk and disk[0]

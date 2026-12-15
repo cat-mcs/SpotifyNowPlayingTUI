@@ -1,6 +1,7 @@
 """Cover art and lyrics for nowplaying. No login or API key.
-- cover: the image link the player itself gives over MPRIS. Drawn with the kitty graphics protocol where the
-  terminal has it (Konsole, kitty, Ghostty, WezTerm), otherwise as coloured half blocks.
+- cover: the image link the player itself gives. Drawn with the kitty graphics protocol where the
+  terminal has it (Konsole, kitty, Ghostty, WezTerm), otherwise as coloured half blocks. Pictures are read with
+  Pillow, or on macOS without it, with the sips tool that comes with the system.
 - lyrics: lrclib.net, a free public database. Only asked while the lyrics view is open.
 """
 
@@ -10,8 +11,11 @@ import io
 import json
 import os
 import re
+import shutil
 import struct
+import subprocess
 import sys
+import tempfile
 import termios
 import threading
 import time
@@ -19,13 +23,92 @@ import urllib.error
 import urllib.parse
 from bisect import bisect_right
 
-from .common import AGENT, cell, clean, debug, fetch, wrap
+from .common import AGENT, MAC, cell, clean, debug, fetch, wrap
 from .theme import hues
 
 try:
     from PIL import Image
 except ImportError:
     Image = None
+
+
+# ---- pictures: width, height, and the picture at another size as PNG or as rows of (r, g, b) ----
+class Pillow:
+    def __init__(self, raw):
+        im = Image.open(io.BytesIO(raw))
+        im.draft("RGB", (1000, 1000))
+        self.im = im.convert("RGB")
+        self.width, self.height = self.im.size
+
+    def png(self, w, h):
+        b = io.BytesIO()
+        self.im.resize((w, h), Image.LANCZOS).save(b, "PNG", compress_level=1)
+        return b.getvalue()
+
+    def pixels(self, w, h):
+        px = self.im.resize((w, h), Image.LANCZOS).load()
+        return [[px[x, y] for x in range(w)] for y in range(h)]
+
+
+class Sips:  # macOS without Pillow
+    def __init__(self, raw):
+        self.raw = raw
+        got = self.run(["-g", "pixelWidth", "-g", "pixelHeight"])
+        size = dict(re.findall(r"pixel(Width|Height): (\d+)", got.decode(errors="replace")))
+        self.width, self.height = int(size["Width"]), int(size["Height"])
+
+    def run(self, args, out=None):  # sips on a copy of the picture -> what it printed, or the file it made
+        d = tempfile.mkdtemp(prefix="nowplaying-")
+        try:
+            src = os.path.join(d, "in")
+            with open(src, "wb") as f:
+                f.write(self.raw)
+            dst = [os.path.join(d, "out")] if out else []
+            got = subprocess.run(
+                ["sips", *args, src, *(["--out"] + dst if dst else [])],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=20,
+                check=True,
+            ).stdout
+            if not dst:
+                return got
+            with open(dst[0], "rb") as f:
+                return f.read()
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def png(self, w, h):
+        return self.run(["-s", "format", "png", "-z", str(h), str(w)], out=True)
+
+    def pixels(self, w, h):
+        return bmp(self.run(["-s", "format", "bmp", "-z", str(h), str(w)], out=True))
+
+
+def bmp(b):  # an uncompressed 24 or 32 bit BMP -> rows of (r, g, b), top first
+    (start,) = struct.unpack_from("<I", b, 10)
+    w, h, _, bits, packed = struct.unpack_from("<iiHHI", b, 18)
+    if bits not in (24, 32) or packed not in (0, 3):
+        raise ValueError("BMP kind")
+    step = bits // 8
+    stride = (w * step + 3) & ~3
+    rows = []
+    for y in range(abs(h)):
+        at = start + y * stride
+        rows.append([(b[i + 2], b[i + 1], b[i]) for i in range(at, at + w * step, step)])
+    return rows if h < 0 else rows[::-1]
+
+
+def reader():  # what reads pictures, for --check: "Pillow 11.0.0", "sips", or None if nothing can
+    if Image:
+        import PIL
+
+        return "Pillow " + PIL.__version__
+    return "sips" if MAC and shutil.which("sips") else None
+
+
+def picture(raw):  # -> a picture, or None if there is nothing to read it with
+    return Pillow(raw) if Image else Sips(raw) if reader() else None
 
 
 def cell_size():  # pixels per character cell
@@ -55,6 +138,7 @@ class Cover:
 
     def __init__(self):
         self.sharp = graphics()
+        self.able = bool(reader())
         self.images = {}
         self.busy = set()
         self.failed = {}
@@ -65,7 +149,7 @@ class Cover:
         self.found = {}  # url -> the cover's main hues (theme.hues), read as it loads
 
     def tint(self, url):  # -> (known, hues): known is False while the cover loads; hues is [] without colour
-        if not url or not Image or url in self.failed:
+        if not url or not self.able or url in self.failed:
             return True, []
         if url in self.found:
             return True, self.found[url]
@@ -73,7 +157,7 @@ class Cover:
         return False, []
 
     def get(self, url):  # the image, or None while it loads / if there is none
-        if not url or not Image:
+        if not url or not self.able:
             return None
         if url in self.images:
             return self.images[url]
@@ -91,12 +175,11 @@ class Cover:
                 raw = fetch(url, 20 << 20)
             else:
                 raise ValueError("unsupported link")
-            im = Image.open(io.BytesIO(raw))
-            im.draft("RGB", (1000, 1000))
-            im = im.convert("RGB")
+            im = picture(raw)
+            if not im:
+                raise ValueError("no way to read pictures")
             try:
-                px = im.resize((48, 48), Image.BOX).load()
-                found = hues([[px[x, y] for x in range(48)] for y in range(48)])
+                found = hues(im.pixels(48, 48))  # Pillow, or sips on macOS
             except Exception:
                 debug("cover colours " + url)
                 found = []
@@ -121,11 +204,10 @@ class Cover:
     def encode(self, key):  # in a thread: 20-40 ms at full size
         im, (url, w, h) = self.images.get(key[0]), key
         try:
-            b = io.BytesIO()
-            im.resize((w, h), Image.LANCZOS).save(b, "PNG", compress_level=1)
+            data = base64.b64encode(im.png(w, h)).decode()
             while len(self.ready) >= 4:
                 self.ready.pop(next(iter(self.ready)))
-            self.ready[key] = base64.b64encode(b.getvalue()).decode()
+            self.ready[key] = data
         except Exception:
             debug("cover picture")
             self.failed[url] = time.monotonic()
@@ -178,14 +260,18 @@ class Cover:
         key = (url, cols, rows)
         if key not in self.cache:
             c, r = self.fit(im, cols, rows)
-            px = im.resize((c, r * 2), Image.LANCZOS).load()
+            try:
+                px = im.pixels(c, r * 2)
+            except Exception:
+                debug("cover blocks")
+                return [" " * cols] * rows
             left = (cols - c) // 2
             pad = " " * left
             end = "\x1b[0m" + " " * (cols - c - left)
             body = [
                 pad
                 + "".join(
-                    "\x1b[38;2;%d;%d;%dm\x1b[48;2;%d;%d;%dm▀" % (px[x, 2 * y] + px[x, 2 * y + 1])
+                    "\x1b[38;2;%d;%d;%dm\x1b[48;2;%d;%d;%dm▀" % (px[2 * y][x] + px[2 * y + 1][x])
                     for x in range(c)
                 )
                 + end

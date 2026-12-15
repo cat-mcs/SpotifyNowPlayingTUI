@@ -127,7 +127,8 @@ Your library stays on your computer, in `~/.cache/nowplaying-*`. These services 
 - Spotify offers no way to add to its own queue from outside, so the queue lives in nowplaying and only runs while it is open.
 - Long discographies are incomplete: the public pages list only part of them.
 - Choosing a specific song may not work with a free Spotify account; this has not been tested.
-- The library is for Spotify only. With Music on macOS, or another player on Linux, there are the controls and lyrics, and the cover where the player gives one.
+- The library is for Spotify only. With another player on Linux there are the controls and lyrics, and the cover where the player gives one. With Music on macOS there are the controls and lyrics, but no cover.
+- On macOS, Spotify repeats the whole list but not a single song: it offers no way to ask for that from outside, so `r` goes between off and repeat all.
 - On macOS, Spotify comes to the front whenever it is told to play a song. nowplaying hands the focus straight back, so the window may flicker for a moment.
 - In daily use on Fedora with PipeWire, Konsole and the Flatpak version of Spotify, and on macOS with kitty. The Snap version and PulseAudio are supported but untested.
 

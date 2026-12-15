@@ -200,10 +200,8 @@ class Screen:
             bg = paint.get(i) if paint else None
             if self.last.get(i) == (l, bg):
                 continue
-            self.last[i] = (
-                l,
-                bg,
-            )  # beside the library, pad with spaces: erasing would go to the window's edge
+            self.last[i] = l, bg
+            # beside the library, pad with spaces: erasing would go to the window's edge
             end = " " * max(0, lay.box[0] - 2 - width(ANSI.sub("", l))) if lay.side else "\x1b[K"
             if bg:  # every reset in the row sets it again
                 code = "\x1b[48;2;%d;%d;%dm" % bg

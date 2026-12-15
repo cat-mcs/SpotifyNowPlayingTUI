@@ -56,6 +56,7 @@ The command is `nowplaying`. If something is missing, `nowplaying --check` shows
 | `-` `=` | volume |
 | `z` `r` | shuffle / repeat |
 | `v` `y` | spectrum / lyrics |
+| `c` | colours from the album cover, on / off |
 | `\` `\|` | next / previous spectrum style |
 | `h` `j` `k` `l`, arrows | move; `h` / `l` also close and open folders |
 | `g` `G` | top / bottom of the list |
@@ -80,6 +81,8 @@ nowplaying asks the terminal for its colours when it starts, so after changing t
 
 To pick one yourself, set `NOWPLAYING_THEME` to `mocha`, `macchiato`, `frappe` or `latte`.
 
+While a song plays, its cover tints the theme: titles, labels, bars and the spectrum take the cover's main colour, at the lightness and saturation of your theme, so the result still looks like your theme. The background stays as it is, and so do the green and yellow of playing and paused. Black-and-white covers leave the theme alone, and the colours fade over half a second when the song changes. `c` switches this off, and on again; nowplaying remembers which.
+
 ## How it works
 
 | File | Job |
@@ -87,7 +90,7 @@ To pick one yourself, set `NOWPLAYING_THEME` to `mocha`, `macchiato`, `frappe` o
 | `app.py` | layout, keys, main loop |
 | `player.py` | talks to the player over D-Bus (MPRIS) |
 | `cava.py`, `designs.py` | spectrum data and styles |
-| `theme.py` | colours, from the terminal's theme |
+| `theme.py` | colours, from the terminal's theme and the album cover |
 | `extras.py` | cover art and lyrics |
 | `library.py` | the library pane |
 | `spotify_db.py`, `protobuf.py` | read the Spotify app's local database; never write to it |

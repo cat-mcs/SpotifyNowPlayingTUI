@@ -15,7 +15,7 @@ import time
 import tty
 
 from . import __version__, cava
-from .common import clean, fit, mmss, save_text, width
+from .common import clean, fit, load_text, mmss, save_text, width
 from .designs import (
     DESIGNS,
     KEYW,
@@ -31,7 +31,7 @@ from .designs import (
 from .extras import Cover, Lyrics, cell_size
 from .library import Pane
 from .player import Clock, Player, is_spotify, pick, playing_id
-from .theme import detect, recall, theme
+from .theme import blend, detect, recall, theme, tint
 
 
 def colours():  # the escape codes the library and the lyrics are drawn with
@@ -171,7 +171,8 @@ def info(svc, p, secs, lay, design, queued=0):  # -> (lines, key hints, {line nu
             + on(loop != "None", "r repeat" + {"Track": " song", "Playlist": " all"}.get(loop, ""))
         )
     keys = "󰒮 p   " + ("󰏤" if playing else "󰐊") + " space   󰒭 n" + ("   \\ " + design if design else "")
-    for hint in (() if design else ("v spectrum",)) + ("y lyrics", ", . seek", "- = vol"):  # as many as fit
+    hints = (() if design else ("v spectrum",)) + ("y lyrics", ", . seek", "- = vol", "c colours")
+    for hint in hints:  # as many as fit
         if len(keys) + 3 + len(hint) > lay.w:
             break
         keys += "   " + hint
@@ -263,6 +264,7 @@ SCREEN_OFF = R + "\x1b[?7h\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l"
 
 class App:
     TICK = 0.1  # seconds between looks when no spectrum frame arrives
+    FADE, STEP = 0.5, 0.03  # colours follow a new cover over FADE seconds, a step every STEP
 
     def __init__(self):
         self.colours = colours()
@@ -280,6 +282,9 @@ class App:
             self.pane.refused,
         )
         self.design, self.view, self.show = saved_design(), saved_view(), True
+        self.tinting = load_text("tint") != "off"  # colours from the cover; c switches it
+        self.wanted = self.fade = self.shown = None  # see follow_cover()
+        self.fading = False
         self.dirty = True  # the layout must be worked out again
         self.quit = False
         self.cava = None
@@ -357,6 +362,9 @@ class App:
             self.set_view("wave")
         elif k == "y":
             self.set_view("wave" if self.view == "lyrics" else "lyrics")  # again: back to the spectrum
+        elif k == "c":
+            self.tinting = not self.tinting
+            save_text("tint", "on" if self.tinting else "off")
         elif k in (",", ".", "<", ">", "+", "=", "-", "z", "r"):
             player.adjust(k)
         elif k == "n" and pane.queue.skip():
@@ -376,10 +384,33 @@ class App:
         )
         return self.lyrics.draw(lay.chars, n, self.colours, secs)
 
+    def follow_cover(self, url):  # the theme, tinted by the playing song's cover, fading to each new one
+        key = (url if self.tinting else None, id(theme.base))
+        if key != self.wanted:
+            known, found = self.cover.tint(key[0]) if key[0] else (True, [])
+            if known:  # else keep the colours of the last cover while this one loads
+                want = tint(theme.base, found)
+                self.wanted = key
+                self.fade = (self.shown or theme.base, want, time.monotonic())
+        if not self.fade:
+            return
+        start, end, at = self.fade
+        u = (time.monotonic() - at) / self.FADE
+        self.fading = u < 1
+        shown = blend(start, end, u)
+        if shown != self.shown:
+            self.shown = shown
+            theme.show(shown)
+            self.colours = colours()
+            for k in ("cg", "cgr", "tc"):  # the spectrum's colours, kept by its designs
+                self.memo.pop(k, None)
+            self.pane.cache.clear()
+
     def draw(self):
         lay = self.lay
         svc, p = self.player.snapshot()
         m = p["Metadata"] if svc else {}
+        self.follow_cover(m.get("mpris:artUrl") if svc else None)
         secs = 0
         if svc:
             secs = self.clock.read(p, m.get("mpris:trackid") or m.get("xesam:title"))
@@ -432,9 +463,8 @@ class App:
             if self.cava:
                 self.cava.check()
             proc = self.cava and self.cava.proc
-            ready = select.select([fd] + ([proc.stdout] if proc else []), [], [], 0 if fresh else self.TICK)[
-                0
-            ]
+            tick = self.STEP if self.fading else self.TICK
+            ready = select.select([fd] + ([proc.stdout] if proc else []), [], [], 0 if fresh else tick)[0]
             if fd in ready:
                 for k in read_keys(fd):
                     self.on_mouse(*k[1:]) if k[0] == "mouse" else self.on_key(k)
@@ -444,7 +474,7 @@ class App:
             if proc and proc.stdout in ready and self.frame():
                 fresh = True
             now = time.monotonic()
-            if fresh or now - drawn >= self.TICK:
+            if fresh or now - drawn >= tick:
                 self.draw()
                 drawn = now
 

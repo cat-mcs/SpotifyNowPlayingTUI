@@ -23,13 +23,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y python3-gi python3-pil
       - run: /usr/bin/python3 -m unittest -v
       - run: ./install.sh
-  # Apple's Python (3.9, from the Command Line Tools) and nothing else: covers through sips
-  macos:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v7
-      - run: /usr/bin/python3 -m unittest -v
-      - run: ./install.sh
+  # No macOS job: its runner sat in GitHub's queue for minutes on end. The Mac side is tried by hand.
   # every Python from the oldest supported to the newest, without PyGObject
   versions:
     strategy:

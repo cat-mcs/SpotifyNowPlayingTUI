@@ -94,7 +94,7 @@ To pick one yourself, set `NOWPLAYING_THEME` to `mocha`, `macchiato`, `frappe` o
 
 While a song plays, its cover tints the theme: titles, labels, bars and the spectrum take the cover's main colour, at the lightness and saturation of your theme, so the result still looks like your theme. The background stays as it is, and so do the green and yellow of playing and paused. Black-and-white covers leave the theme alone, and the colours fade over half a second when the song changes.
 
-Press `c` once more and the background takes the cover's hue too, as light as your theme's, with a soft glow behind the song's details. This needs a terminal that tells nowplaying its colours and lets it set its background (kitty, iTerm2, WezTerm, Ghostty, GNOME Terminal and most others); your own background comes back when nowplaying quits or is suspended. A third `c` turns the cover's colours off. nowplaying remembers which you chose.
+Press `c` once more and the background takes the cover's hue too, as light as your theme's (a translucent window stays translucent). This needs a terminal that tells nowplaying its colours and lets it set its background (kitty, iTerm2, WezTerm, Ghostty, GNOME Terminal and most others); your own background comes back when nowplaying quits or is suspended. A third `c` turns the cover's colours off. nowplaying remembers which you chose.
 
 ## How it works
 

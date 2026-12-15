@@ -31,7 +31,7 @@ from .designs import (
 from .extras import Cover, Lyrics, cell_size, reader
 from .library import Pane
 from .player import Clock, Player, backend, is_spotify, pick, playing_id, problem
-from .theme import blend, detect, glow, mix, recall, theme, tint
+from .theme import blend, detect, recall, theme, tint, tint_background
 
 
 def colours():  # the escape codes the library and the lyrics are drawn with
@@ -199,24 +199,19 @@ class Screen:
         self.last.clear()
         sys.stdout.write("\x1b[2J")  # goes out together with the next draw
 
-    def draw(self, lines, lay, library, paint=None):  # paint: {row: colour} for the background of those rows
+    def draw(self, lines, lay, library):
         buf = []
         for i in range(lay.full if lay.side else lay.rows):
             l = "  " + lines[i] if i < len(lines) and lines[i] else ""
-            bg = paint.get(i) if paint else None
-            if self.last.get(i) == (l, bg):
+            if self.last.get(i) == l:
                 continue
-            self.last[i] = l, bg
-            # beside the library, pad with spaces: erasing would go to the window's edge
+            self.last[i] = l  # beside the library, pad with spaces: erasing would go to the window's edge
             end = "\x1b[K"
             if lay.side:
                 room, used = lay.box[0] - 2, width(ANSI.sub("", l))
                 if used > room:  # never draw over the library
                     l, used = clip(l, room) + R, room
                 end = " " * (room - used)
-            if bg:  # every reset in the row sets it again
-                code = "\x1b[48;2;%d;%d;%dm" % bg
-                l, end = code + l.replace(R, R + code), end + R
             buf.append("\x1b[%d;1H%s%s" % (i + 1, l, end))
         for i, l in enumerate(library or []):
             if self.last.get(("list", i)) == l:
@@ -299,7 +294,7 @@ SCREEN_ON = "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h" + PROTOCOL_ON
 SCREEN_OFF = R + PROTOCOL_OFF + "\x1b[?7h\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l"
 # the terminal's own background: set it, and back to the terminal's setting
 SET_BG, RESET_BG = "\x1b]11;rgb:%02x/%02x/%02x\x1b\\", "\x1b]111\x1b\\"
-TINTS = "cover", "glow", "off"  # what c goes through: the cover's hue, also on the background, none
+TINTS = "cover", "background", "off"  # what c goes through: the cover's hue, the background's too, none
 
 
 class App:
@@ -322,7 +317,8 @@ class App:
             self.pane.refused,
         )
         self.design, self.view, self.show = saved_design(), saved_view(), True
-        self.tinting = {"off": "off", "glow": "glow"}.get(load_text("tint"), "cover")  # one of TINTS
+        saved = load_text("tint")  # "glow": what the background was called at first
+        self.tinting = {"off": "off", "background": "background", "glow": "background"}.get(saved, "cover")
         self.wanted = self.fade = self.shown = None  # see follow_cover()
         self.fading = self.painted = False  # painted: the terminal's background is ours
         self.dirty = True  # the layout must be worked out again
@@ -406,8 +402,8 @@ class App:
         elif k == "y":
             self.set_view("wave" if self.view == "lyrics" else "lyrics")  # again: back to the spectrum
         elif k == "c":  # the background only where the terminal said what it was, so it can be put back
-            modes = [t for t in TINTS if t != "glow" or theme.from_terminal]
-            now = self.tinting if self.tinting in modes else "cover"  # a glow it can't show is shown as cover
+            modes = [t for t in TINTS if t != "background" or theme.from_terminal]
+            now = self.tinting if self.tinting in modes else "cover"  # what it shows where it can't
             self.tinting = modes[(modes.index(now) + 1) % len(modes)]
             save_text("tint", self.tinting)
         elif k in (",", ".", "<", ">", "+", "=", "-", "z", "r"):
@@ -430,12 +426,12 @@ class App:
         return self.lyrics.draw(lay.chars, n, self.colours, secs)
 
     def follow_cover(self, url):  # the theme, tinted by the playing song's cover, fading to each new one
-        mode = "cover" if self.tinting == "glow" and not theme.from_terminal else self.tinting
+        mode = "cover" if self.tinting == "background" and not theme.from_terminal else self.tinting
         key = (url if mode != "off" else None, mode, id(theme.base))
         if key != self.wanted:
             known, found = self.cover.tint(key[0]) if key[0] else (True, [])
             if known:  # else keep the colours of the last cover while this one loads
-                want = (glow if mode == "glow" else tint)(theme.base, found)
+                want = (tint_background if mode == "background" else tint)(theme.base, found)
                 self.wanted = key
                 self.fade = (self.shown or theme.base, want, time.monotonic())
         if not self.fade:
@@ -451,7 +447,8 @@ class App:
             for k in ("cg", "cgr", "tc"):  # the spectrum's colours, kept by its designs
                 self.memo.pop(k, None)
             self.pane.cache.clear()
-            if shown["bg"] != theme.base["bg"]:  # glow: the whole window's background follows the cover
+            # the terminal's own background, for the whole window, translucent or not
+            if shown["bg"] != theme.base["bg"]:
                 sys.stdout.write(SET_BG % shown["bg"])
                 self.painted = True
             elif self.painted:
@@ -461,12 +458,6 @@ class App:
         if self.painted:
             sys.stdout.write(RESET_BG)
             self.painted = False
-
-    def glow_rows(self):  # glow: {row: background}, the cover's colour fading out down the song's details
-        top = self.shown and self.shown.get("glow")
-        if not top or top == self.shown["bg"]:
-            return None
-        return {i: mix(top, self.shown["bg"], i / self.lay.head) for i in range(self.lay.head)}
 
     def draw(self):
         lay = self.lay
@@ -513,7 +504,7 @@ class App:
             library = self.pane.draw(
                 lay.box[2], lay.box[3], self.colours, p.get("PlaybackStatus") == "Playing", lay.box[0]
             )
-        self.screen.draw(lines + ["", keys], lay, library, self.glow_rows())
+        self.screen.draw(lines + ["", keys], lay, library)
         if lay.art and self.cover.sharp:
             self.cover.sync(m.get("mpris:artUrl"), 3 + lay.text + 2, 2, lay.art, lay.head - 1)
 

@@ -592,7 +592,7 @@ class Parts(unittest.TestCase):
         a.cover = types.SimpleNamespace(tint=lambda url: (bool(loaded), found if loaded else []))
         a.tinting, a.wanted, a.fade, a.shown, a.fading, a.painted = mode, None, None, None, False, False
         a.memo, a.pane = {"cg": 1, "trail": 2}, types.SimpleNamespace(cache={"main": 1})
-        a.lay, a.spectrum, a.player = types.SimpleNamespace(box=None, head=6), False, None
+        a.lay, a.spectrum, a.player = types.SimpleNamespace(box=None), False, None
         out = io.StringIO()
         patch = unittest.mock.patch.object(app.sys, "stdout", out)
         patch.start()
@@ -622,9 +622,7 @@ class Parts(unittest.TestCase):
         a.follow_cover("cover")
         self.assertEqual((theme.theme.accent, a.fading), (theme.tint(base, found)["accent"], False))
         self.assertEqual((a.memo, a.pane.cache), ({"trail": 2}, {}))  # the spectrum's colours are made again
-        self.assertEqual(
-            (theme.theme.bg, out.getvalue(), a.glow_rows()), (base["bg"], "", None)
-        )  # background: yours
+        self.assertEqual((theme.theme.bg, out.getvalue()), (base["bg"], ""))  # the background: yours
         a.on_key("c")  # the terminal didn't say what its background is: straight to off, and remembered
         self.assertEqual((a.tinting, common.load_text("tint")), ("off", "off"))
         self.faded(a)
@@ -632,32 +630,31 @@ class Parts(unittest.TestCase):
         theme.theme.from_terminal = True
         a.on_key("c")
         a.on_key("c")
-        self.assertEqual(common.load_text("tint"), "glow")
+        self.assertEqual(common.load_text("tint"), "background")
 
-    def test_glow(self):  # the window's own background follows the cover, and is put back
-        a, found, out = self.tinted("glow")
+    def test_background(self):  # the window's own background takes the cover's hue, and is given back
+        a, found, out = self.tinted("background")
         base = theme.theme.base
         self.faded(a)
-        # the terminal didn't say what its background is: the cover's hue only, and the background left alone
+        # the terminal didn't say what its background is: the cover's hue for the text only
         self.assertEqual(
             (theme.theme.accent, theme.theme.bg), (theme.tint(base, found)["accent"], base["bg"])
         )
-        self.assertEqual((out.getvalue(), a.glow_rows()), ("", None))
+        self.assertEqual(out.getvalue(), "")
         theme.theme.from_terminal = True
         self.faded(a)
-        want = theme.glow(base, found)
+        want = theme.tint_background(base, found)
         self.assertEqual((theme.theme.bg, theme.theme.accent), (want["bg"], want["accent"]))
-        self.assertIn(app.SET_BG % want["bg"], out.getvalue())
-        rows = a.glow_rows()
-        self.assertEqual(
-            (rows[0], len(rows)), (want["glow"], 6)
-        )  # brightest at the top, fading down the details
+        self.assertIn(app.SET_BG % want["bg"], out.getvalue())  # the terminal's setting, not painted cells
+        self.assertNotIn("\x1b[48;", out.getvalue())
         a.on_key("c")  # off: the terminal gets its own background back
         self.faded(a)
         self.assertTrue(out.getvalue().endswith(app.RESET_BG))
-        self.assertEqual((theme.theme.bg, a.painted, a.glow_rows()), (base["bg"], False, None))
+        self.assertEqual((theme.theme.bg, a.painted), (base["bg"], False))
 
-    def test_glow_colours(self):  # readable on the glow and under it; the background as light as the theme's
+    def test_background_colours(
+        self,
+    ):  # readable on it; as light as the theme's background, in the cover's hue
         found = theme.hues(self.ORANGE_AND_BLUE)
         vga = {
             i: theme.rgb(h)
@@ -669,25 +666,14 @@ class Parts(unittest.TestCase):
             theme.derive((253, 246, 227), (101, 123, 131), vga),
         ]
         for base in palettes:
-            g = theme.glow(base, found)
-            self.assertAlmostEqual(theme.lch(g["bg"])[0], theme.lch(base["bg"])[0], delta=0.01)
+            t = theme.tint_background(base, found)
+            self.assertAlmostEqual(theme.lch(t["bg"])[0], theme.lch(base["bg"])[0], delta=0.01)
+            if theme.lch(base["bg"])[0] > 0.05:  # pure black has no hue to take, and stays black
+                self.assertLess(abs(theme.lch(t["bg"])[2] - found[0][2]), 20)
             for k in ("accent", "second", "good", "warn"):
-                for under in (g["bg"], g["glow"]):
-                    self.assertGreaterEqual(theme.contrast(g[k], under), 3, (k, base["bg"]))
-            self.assertGreater(theme.contrast(g["text"], g["sel"]), 3)
-        self.assertIs(theme.glow(palettes[0], []), palettes[0])
-
-    def test_painted_rows(self):  # a row's own background, set again after each reset in it
-        screen, lay = app.Screen(), types.SimpleNamespace(side=False, rows=2, full=2, box=None)
-        out = io.StringIO()
-        with unittest.mock.patch.object(app.sys, "stdout", out):
-            screen.draw(["a" + app.R + "b", "c"], lay, None, {0: (1, 2, 3)})
-            code = "\x1b[48;2;1;2;3m"
-            self.assertIn("\x1b[1;1H" + code + "  a" + app.R + code + "b\x1b[K" + app.R, out.getvalue())
-            self.assertIn("\x1b[2;1H  c\x1b[K", out.getvalue())
-            out.truncate(0)
-            screen.draw(["a" + app.R + "b", "c"], lay, None, None)  # the glow gone: that row again, plain
-            self.assertEqual(out.getvalue().replace("\x00", ""), "\x1b[1;1H  a" + app.R + "b\x1b[K")
+                self.assertGreaterEqual(theme.contrast(t[k], t["bg"]), 3, (k, base["bg"]))
+            self.assertGreater(theme.contrast(t["text"], t["sel"]), 3)
+        self.assertIs(theme.tint_background(palettes[0], []), palettes[0])
 
     def test_bright_shades(self):
         dark = {i: theme.rgb("458588") for i in range(1, 7)} | {i: theme.rgb("83a598") for i in range(9, 15)}

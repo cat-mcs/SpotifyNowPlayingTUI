@@ -12,6 +12,7 @@ import tempfile
 import termios
 import threading
 import time
+import types
 import unittest
 import unittest.mock
 import urllib.error
@@ -550,6 +551,69 @@ class Parts(unittest.TestCase):
                 self.assertGreater(theme.contrast(c["text"], c["sel"]), 3)
                 theme.theme.use(c)
                 self.assertTrue(designs.d_led([3] * 20, [], 4, 40, {}))
+
+    ORANGE_AND_BLUE = [[(240, 140, 40)] * 48] * 30 + [[(30, 60, 160)] * 48] * 18
+
+    def test_cover_hues(self):  # the main vivid colours of a cover; none from a black-and-white one
+        got = theme.hues(self.ORANGE_AND_BLUE)
+        self.assertEqual(len(got), 2)
+        self.assertTrue(40 < got[0][2] < 75 and 230 < got[1][2] < 290, got)  # orange first, then blue
+        self.assertEqual(theme.hues([[(v, v, v) for v in range(0, 240, 5)]] * 48), [])
+
+    def test_tint_keeps_the_theme(self):  # the cover's hue, the theme's lightness, readable on its background
+        found = theme.hues(self.ORANGE_AND_BLUE)
+        vga = {
+            i: theme.rgb(h)
+            for i, h in enumerate("000000 aa0000 00aa00 aa5500 0000aa aa00aa 00aaaa aaaaaa".split())
+        }
+        palettes = [theme.catppuccin(n) for n in theme.CATPPUCCIN]
+        palettes += [
+            theme.derive((0, 0, 0), (170, 170, 170), vga),
+            theme.derive((253, 246, 227), (101, 123, 131), vga),
+        ]
+        for base in palettes:
+            t = theme.tint(base, found)
+            for k in ("bg", "text", "good", "warn", "dim", "off"):
+                self.assertEqual(t[k], base[k], k)  # the background, and playing / paused, stay as they were
+            self.assertGreaterEqual(theme.contrast(t["accent"], t["bg"]), 3)
+            self.assertGreaterEqual(theme.contrast(t["second"], t["bg"]), 3)
+            self.assertGreater(theme.contrast(t["text"], t["sel"]), 3)
+            self.assertEqual(len(t["grad"]), len(base["grad"]))
+            if base in palettes[:4]:  # Catppuccin: the same lightness, in the cover's hue
+                self.assertAlmostEqual(theme.lch(t["accent"])[0], theme.lch(base["accent"])[0], delta=0.03)
+                self.assertLess(abs(theme.lch(t["accent"])[2] - found[0][2]), 15)
+        self.assertIs(theme.tint(palettes[0], []), palettes[0])  # black and white: the theme as it is
+
+    def test_colours_follow_the_cover(self):
+        self.addCleanup(theme.theme.show, theme.theme.base)
+        base, loaded = theme.theme.base, []
+        found = theme.hues(self.ORANGE_AND_BLUE)
+        a = app.App.__new__(app.App)
+        a.cover = types.SimpleNamespace(tint=lambda url: (bool(loaded), found if loaded else []))
+        a.tinting, a.wanted, a.fade, a.shown, a.fading = True, None, None, None, False
+        a.memo, a.pane = {"cg": 1, "trail": 2}, types.SimpleNamespace(cache={"main": 1})
+        a.follow_cover("cover")  # still loading: the colours stay as they are
+        self.assertEqual(theme.theme.accent, base["accent"])
+        loaded.append(1)
+        a.follow_cover("cover")
+        start, end, at = a.fade
+        a.fade = start, end, at - a.FADE / 2  # halfway
+        a.follow_cover("cover")
+        self.assertTrue(a.fading)
+        self.assertNotIn(theme.theme.accent, (base["accent"], end["accent"]))
+        a.fade = start, end, at - a.FADE
+        a.follow_cover("cover")
+        self.assertEqual((theme.theme.accent, a.fading), (theme.tint(base, found)["accent"], False))
+        self.assertEqual((a.memo, a.pane.cache), ({"trail": 2}, {}))  # the spectrum's colours are made again
+        a.lay, a.spectrum, a.player = types.SimpleNamespace(box=None), False, None
+        a.on_key("c")  # off: back to the theme, and remembered
+        self.assertEqual((a.tinting, common.load_text("tint")), (False, "off"))
+        a.follow_cover("cover")
+        a.fade = a.fade[0], a.fade[1], a.fade[2] - a.FADE
+        a.follow_cover("cover")
+        self.assertEqual(theme.theme.accent, base["accent"])
+        a.on_key("c")
+        self.assertEqual(common.load_text("tint"), "on")
 
     def test_bright_shades(self):
         dark = {i: theme.rgb("458588") for i in range(1, 7)} | {i: theme.rgb("83a598") for i in range(9, 15)}

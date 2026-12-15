@@ -1,10 +1,13 @@
 """Colours: those of the terminal it runs in. The terminal is asked for its background, text and 16 colours, and
 everything else (greys, highlights, the spectrum's gradient) is worked out from them. NOWPLAYING_THEME overrides it.
+While a song plays, the main hue of its cover tints them (tint()): the hue is the cover's, the lightness and
+saturation stay the theme's, so it still looks like the theme.
 """
 
 import colorsys
 import glob
 import json
+import math
 import os
 import re
 import select
@@ -39,9 +42,13 @@ class Theme:
     sel / sel2: the selected row in the column in use / the other one, grad: the spectrum, low to high."""
 
     def __init__(self):
-        self.__dict__.update(catppuccin("mocha"))
+        self.use(catppuccin("mocha"))
 
-    def use(self, colours):
+    def use(self, colours):  # the terminal's own colours
+        self.base = colours
+        self.show(colours)
+
+    def show(self, colours):  # what the screen shows: the base, or the base tinted by a cover
         self.__dict__.update(colours)
 
 
@@ -111,6 +118,131 @@ def derive(bg, text, ansi):  # ansi: {0-15: colour}, possibly incomplete
         sel2=mix(bg, text, 0.05),
         grad=[cyan, blue, magenta, red],
     )
+
+
+# ---- colours from the album cover ----
+# OKLab (https://bottosson.github.io/posts/oklab/): lightness, saturation (chroma) and hue as eyes see them, so a
+# hue can change while lightness and saturation stay put.
+def lab(c):
+    r, g, b = ((v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4) for v in (x / 255 for x in c))
+    l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b) ** (1 / 3)
+    m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b) ** (1 / 3)
+    s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b) ** (1 / 3)
+    return (
+        0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s,
+        1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s,
+        0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s,
+    )
+
+
+def lch(c):  # -> (lightness 0-1, chroma, hue in degrees)
+    L, a, b = lab(c)
+    return L, math.hypot(a, b), math.degrees(math.atan2(b, a)) % 360
+
+
+def from_lch(L, C, H):  # the nearest colour a screen can show: less saturated if need be
+    def at(c):
+        a, b = c * math.cos(math.radians(H)), c * math.sin(math.radians(H))
+        l = (L + 0.3963377774 * a + 0.2158037573 * b) ** 3
+        m = (L - 0.1055613458 * a - 0.0638541728 * b) ** 3
+        s = (L - 0.0894841775 * a - 1.291485548 * b) ** 3
+        rgb = (
+            4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+            -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+            -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s,
+        )
+        if any(v < -0.0005 or v > 1.0005 for v in rgb):
+            return None
+        return tuple(
+            round(
+                255 * min(1, max(0, 12.92 * v if v <= 0.0031308 else 1.055 * max(v, 0) ** (1 / 2.4) - 0.055))
+            )
+            for v in rgb
+        )
+
+    got = at(C)
+    if got:
+        return got
+    lo, hi = 0.0, C
+    for _ in range(20):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if at(mid) else (lo, mid)
+    return at(lo) or (round(255 * L),) * 3
+
+
+def hues(
+    rows,
+):  # rows of (r, g, b), a small copy of the cover -> its main vivid colours as (L, C, H), first first
+    weight, sums, vivid, total = [0.0] * 36, [[0.0, 0.0, 0.0] for _ in range(36)], 0, 0
+    for row in rows:
+        for c in row:
+            total += 1
+            L, a, b = lab(c[:3])
+            C = math.hypot(a, b)
+            if C < 0.04 or L < 0.18 or L > 0.95:
+                continue  # greys, near-black and near-white say nothing about the cover's colour
+            vivid += 1
+            k = int(math.degrees(math.atan2(b, a)) % 360 // 10) % 36
+            w = C * (1.2 - abs(L - 0.65))  # vivid, and neither dark nor pale, counts most
+            weight[k] += w
+            sums[k][0] += L * w
+            sums[k][1] += a * w
+            sums[k][2] += b * w
+    if vivid < total * 0.05:
+        return []  # black and white: nothing to take
+    smooth = [0.25 * weight[k - 1] + 0.5 * weight[k] + 0.25 * weight[(k + 1) % 36] for k in range(36)]
+    peaks = sorted(
+        (
+            k
+            for k in range(36)
+            if smooth[k] > 0 and smooth[k] >= smooth[k - 1] and smooth[k] > smooth[(k + 1) % 36]
+        ),
+        key=lambda k: -smooth[k],
+    )
+    kept = []
+    for k in peaks:
+        if smooth[k] < smooth[peaks[0]] * 0.18:
+            break
+        if all(min(abs(j - k), 36 - abs(j - k)) >= 4 for j in kept):  # 40 degrees apart at least
+            kept.append(k)
+    out = []
+    for k in kept[:2]:
+        w = sum(weight[j % 36] for j in (k - 1, k, k + 1))
+        L, a, b = (sum(sums[j % 36][i] for j in (k - 1, k, k + 1)) / w for i in range(3))
+        out.append((L, math.hypot(a, b), math.degrees(math.atan2(b, a)) % 360))
+    return out
+
+
+def tint(base, found):  # base: a theme's colours; found: hues() of a cover -> base, in the cover's hues
+    if not found:
+        return base
+    L1, C1, H1 = found[0]
+    H2 = found[1][2] if len(found) > 1 else H1 + 35
+    k = min(1, max(0.55, C1 / 0.11))  # a muted cover makes muted colours
+
+    def tone(c, H):  # this colour of the theme, at the cover's hue
+        L, C, _ = lch(c)
+        return from_lch(L, max(C, 0.05) * k, H)
+
+    bg, text = base["bg"], base["text"]
+    accent = readable(tone(base["accent"], H1), bg, text, 3)
+    second = readable(tone(base["second"], H2), bg, text, 3)
+    span = (H2 - H1 + 540) % 360 - 180  # the short way round, from one hue to the other
+    if abs(span) < 40:
+        span = -50 if span < 0 else 50
+    n = len(base["grad"])
+    grad = [tone(g, H1 - span * 0.25 + span * 1.25 * i / (n - 1)) for i, g in enumerate(base["grad"])]
+    sel, sel2 = mix(base["sel"], accent, 0.12), mix(base["sel2"], accent, 0.08)
+    # good and warn (playing, paused) keep their colours, so the status still reads at a glance
+    return dict(base, accent=accent, second=second, grad=grad, sel=sel, sel2=sel2)
+
+
+def blend(a, b, u):  # part of the way from one set of colours to another, for a fade
+    if u >= 1 or len(a["grad"]) != len(b["grad"]):
+        return b
+    out = {k: mix(a[k], b[k], u) for k in NAMES}
+    out["grad"] = [mix(x, y, u) for x, y in zip(a["grad"], b["grad"])]
+    return out
 
 
 # ---- asking the terminal ----

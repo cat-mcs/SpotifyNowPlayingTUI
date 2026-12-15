@@ -24,6 +24,7 @@ import urllib.parse
 from bisect import bisect_right
 
 from .common import AGENT, MAC, cell, clean, debug, fetch, wrap
+from .theme import hues
 
 try:
     from PIL import Image
@@ -145,6 +146,15 @@ class Cover:
         self.live = None
         self.cache = {}
         self.ready = {}
+        self.found = {}  # url -> the cover's main hues (theme.hues), read as it loads
+
+    def tint(self, url):  # -> (known, hues): known is False while the cover loads; hues is [] without colour
+        if not url or not self.able or url in self.failed:
+            return True, []
+        if url in self.found:
+            return True, self.found[url]
+        self.get(url)  # loads it, even where the picture is not shown
+        return False, []
 
     def get(self, url):  # the image, or None while it loads / if there is none
         if not url or not self.able:
@@ -168,6 +178,14 @@ class Cover:
             im = picture(raw)
             if not im:
                 raise ValueError("no way to read pictures")
+            try:
+                found = hues(im.pixels(48, 48))  # Pillow, or sips on macOS
+            except Exception:
+                debug("cover colours " + url)
+                found = []
+            while len(self.found) >= 64:
+                self.found.pop(next(iter(self.found)))
+            self.found[url] = found
             while len(self.images) >= 8:
                 self.images.pop(next(iter(self.images)))
             self.images[url] = im

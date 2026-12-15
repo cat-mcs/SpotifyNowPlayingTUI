@@ -17,11 +17,14 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Topic :: Multimedia :: Sound/Audio :: Players",
 ]
-dependencies = ["PyGObject"]
+# PyGObject is not listed: pip would try to build it from source, which needs development headers and usually
+# fails. Use the distribution's package (see the README), or ask for it with the 'gobject' extra.
+dependencies = []
 dynamic = ["version"]
 
 [project.optional-dependencies]
 covers = ["Pillow"]
+gobject = ["PyGObject"]
 
 [project.scripts]
 nowplaying = "nowplaying.__main__:main"

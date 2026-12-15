@@ -1,13 +1,19 @@
 # Tests for nowplaying: python3 -m unittest
 # A fake player stands in for Spotify, so running them never touches the music; nothing is fetched from the web.
+import io
+import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
+import termios
+import threading
 import time
 import unittest
 import unittest.mock
+import urllib.error
 
 os.environ["XDG_CACHE_HOME"] = tempfile.mkdtemp(prefix="nowplaying-test-")
 sys.dont_write_bytecode = True
@@ -351,6 +357,34 @@ class PaneTest(unittest.TestCase):
         for l in self.draw():
             self.assertLessEqual(common.width(re.sub(r"\x1b\[[0-9;]*[mG]", "", l)), 100)
 
+    def test_e_queues(self):  # shift+enter is a plain enter in many terminals
+        self.pane.sel = 7
+        self.pane.key("e")
+        self.assertEqual([e["tid"] for e in self.pane.queue.items], [tid(8)])
+
+    def test_search_keeps_the_screen_moving(self):  # a big library takes a second: never wait for it
+        pane, real = self.pane, self.pane.local.search
+        pane.local.search = lambda q: time.sleep(0.3) or real(q)
+        pane.key("3")
+        for c in "beyonce":
+            pane.key(c)
+        t = time.monotonic()
+        self.draw()
+        self.assertLess(time.monotonic() - t, 0.2)
+        end = time.monotonic() + 5
+        while "Halo" not in "".join(self.draw()) and time.monotonic() < end:
+            time.sleep(0.02)
+        self.assertIn("Halo", "".join(self.draw()))
+
+    def test_typing_stops_when_the_pane_goes(self):
+        pane = self.pane
+        pane.focus = "side"
+        pane.key("/")
+        pane.key("x")
+        pane.stop_typing()
+        self.assertEqual((pane.typing, pane.sfilter), (None, ""))
+        self.assertFalse(pane.key("q"))  # the player's key again
+
 
 class Parts(unittest.TestCase):
     def test_text(self):
@@ -445,6 +479,70 @@ class Parts(unittest.TestCase):
         times, lines = extras.parse({"syncedLyrics": "[00:02.00] b\n[00:01.00] a"})
         self.assertEqual((times, lines), ([1, 2], ["a", "b"]))
 
+    def test_lyrics_of_unknown_length(self):  # lrclib answers 400 to 'get' without a length: search instead
+        asked = []
+
+        def fetch(url, limit, agent):
+            asked.append(url)
+            if "/api/get" in url:
+                raise urllib.error.HTTPError(url, 400, "Bad Request", {}, None)
+            return json.dumps([{"duration": 200, "syncedLyrics": "[00:01.00] hi"}]).encode()
+
+        with unittest.mock.patch.object(extras, "fetch", fetch):
+            ly = extras.Lyrics()
+            ly.load(("Song", "Band", 0), "")
+            self.assertEqual(ly.store[("Song", "Band", 0)], ([1.0], ["hi"]))
+            self.assertEqual([u for u in asked if "/api/get" in u], [])
+            ly.load(
+                ("Song", "Band", 100), "LP"
+            )  # refused: no lyrics, rather than 'could not reach' and again
+            self.assertEqual(ly.store[("Song", "Band", 100)], "No lyrics for this track")
+
+    def test_saves_from_many_threads(self):  # each its own temporary file: never a mix of two
+        for _ in range(20):
+            texts = [json.dumps(list(range(k, k + 20000))) for k in range(6)]
+            threads = [threading.Thread(target=common.save_text, args=("race.json", t)) for t in texts]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertIn(common.load_text("race.json"), texts)
+        self.assertEqual([f for f in os.listdir(common.CACHE_DIR) if f.endswith(".tmp")], [])
+
+    def test_only_the_spotify_app_is_spotify(self):
+        for name, yes in (
+            ("org.mpris.MediaPlayer2.spotify", True),
+            ("org.mpris.MediaPlayer2.spotify.instance7", True),
+            ("org.mpris.MediaPlayer2.spotifyd", False),
+            ("org.mpris.MediaPlayer2.spotify_player", False),
+            (None, False),
+        ):
+            self.assertEqual(player.is_spotify(name), yes, name)
+
+    def test_suspend(self):  # ctrl+z: the terminal is given back before stopping, and taken again after
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        self.addCleanup(signal.signal, signal.SIGTSTP, signal.getsignal(signal.SIGTSTP))
+        a = app.App.__new__(app.App)
+        a.fd, a.old, a.dirty, a.cover = slave, termios.tcgetattr(slave), False, unittest.mock.Mock()
+        out, seen = io.StringIO(), []
+
+        def kill(pid, sig):
+            seen.append((sig, signal.getsignal(sig), out.getvalue()))
+
+        with (
+            unittest.mock.patch.object(app.os, "kill", kill),
+            unittest.mock.patch.object(app.sys, "stdout", out),
+        ):
+            a.suspend()
+        sig, handler, before = seen[0]
+        self.assertEqual((sig, handler), (signal.SIGTSTP, signal.SIG_DFL))
+        self.assertTrue(before.endswith(app.SCREEN_OFF))
+        self.assertTrue(out.getvalue().endswith(app.SCREEN_ON))
+        self.assertEqual(signal.getsignal(signal.SIGTSTP), a.suspend)
+        self.assertTrue(a.dirty)
+
     def cava(self, scripts):  # each start runs the next script instead of cava
         real = cava.launch
         self.addCleanup(setattr, cava, "launch", real)
@@ -479,6 +577,20 @@ class Parts(unittest.TestCase):
         self.assertEqual(c.read()[0], [3, 4])
         c.stop()
         self.assertEqual(self.used, ["pipewire", "pulse"])
+
+    def test_cava_settings_are_private_and_go(self):
+        bin_ = tempfile.mkdtemp(prefix="nowplaying-bin-")
+        with open(bin_ + "/cava", "w") as f:
+            f.write('#!/bin/sh\necho "1;2"\nsleep 5\n')
+        os.chmod(bin_ + "/cava", 0o755)
+        cava.Cava.methods = ["pipewire", "pulse"]
+        with unittest.mock.patch.dict(os.environ, PATH=bin_ + os.pathsep + os.environ["PATH"]):
+            c = cava.Cava(2, 8, False)
+        self.addCleanup(c.stop)
+        conf = c.proc.conf
+        self.assertEqual(os.stat(conf).st_mode & 0o777, 0o600)
+        self.assertEqual(c.read()[0], [1, 2])
+        self.assertFalse(os.path.exists(conf))  # read on starting: no need to keep it
 
     def test_finds_every_spotify(self):
         for kind in ("/.var/app/com.spotify.Client/cache", "/snap/spotify/common/.cache"):

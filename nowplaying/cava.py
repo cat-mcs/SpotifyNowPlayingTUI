@@ -3,6 +3,7 @@
 import os
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -40,16 +41,33 @@ def methods():  # sound systems to try, the likeliest first
 
 
 def launch(bars, top, stereo, method):
-    path = runtime("nowplaying-cava-%d.conf" % os.getuid())
-    with open(path, "w") as f:
-        f.write(CONFIG.format(bars=bars, top=top, method=method, channels="stereo" if stereo else "mono"))
-    return subprocess.Popen(
-        ["cava", "-p", path],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        bufsize=0,
+    # settings of its own (mkstemp: a new name, readable by the user only), so that two copies of nowplaying
+    # never read each other's. cava reads them on starting: they go once it sends frames (see read), or stops
+    fd, path = tempfile.mkstemp(
+        prefix="nowplaying-cava-", suffix=".conf", dir=os.environ.get("XDG_RUNTIME_DIR")
     )
+    with open(fd, "w") as f:
+        f.write(CONFIG.format(bars=bars, top=top, method=method, channels="stereo" if stereo else "mono"))
+    try:
+        p = subprocess.Popen(
+            ["cava", "-p", path],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        )
+    except OSError:
+        forget(path)
+        raise
+    p.conf = path
+    return p
+
+
+def forget(path):
+    try:
+        os.unlink(path)
+    except (OSError, TypeError):
+        pass
 
 
 class Cava:
@@ -87,6 +105,7 @@ class Cava:
                 p.kill()
                 p.wait()
             p.stdout.close()
+            forget(getattr(p, "conf", None))
 
         p.terminate()
         threading.Thread(target=reap, daemon=True).start()
@@ -111,6 +130,9 @@ class Cava:
             self.lost()
             return None
         self.seen = time.monotonic()
+        if getattr(self.proc, "conf", None):  # it sends frames, so it has read its settings: they can go
+            forget(self.proc.conf)
+            self.proc.conf = None
         *frames, self.buf = (self.buf + chunk).split(b"\n")
         if not frames:
             return None

@@ -33,6 +33,8 @@ from nowplaying.__main__ import main
 main()
 EOF
 chmod 755 "$bin/nowplaying"
+# the commit this is, for --version and --check, and so for bug reports
+git -C "$here" describe --always --dirty >"$data/nowplaying/build.txt" 2>/dev/null || rm -f "$data/nowplaying/build.txt"
 
 echo "installed: $bin/nowplaying"
 case ":$PATH:" in *":$bin:"*) ;; *) echo "note: $bin is not in your PATH" ;; esac

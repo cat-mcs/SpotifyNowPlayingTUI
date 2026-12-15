@@ -15,7 +15,7 @@ import urllib.parse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
-from .common import bare, clean, fetch, fold, norm
+from .common import AGENT, bare, clean, debug, fetch, fold, norm
 
 
 def deezer(path, **q):
@@ -71,6 +71,7 @@ class Web:
             p["rows"] = getattr(self, kind)(id_, p)
             p["note"] = "" if p["rows"] else "nothing found on Spotify"
         except Exception:
+            debug("%s %s" % (kind, id_))
             p["note"] = "could not reach the online catalogue"
             p["failed"] = time.monotonic()
         self.version += 1
@@ -80,6 +81,7 @@ class Web:
             try:
                 return fn(x)
             except Exception:
+                debug("online")
                 return None
 
         return list(self.pool.map(safe, things))
@@ -202,7 +204,7 @@ class Web:
                     + path
                     + "?"
                     + urllib.parse.urlencode(dict(q, fmt="json")),
-                    agent="nowplaying/1.0",
+                    agent=AGENT,  # MusicBrainz asks for a name and a way to get in touch
                 )
             )
 

@@ -79,11 +79,10 @@ class Layout:
             head = 11 if self.rows >= 40 else 9 if self.rows >= 26 else 6 if self.rows >= 20 else 4
         self.head = head
         cw, ch = cell_size()
-        self.art = -(-(self.head - 1) * ch // cw)  # columns for a square cover, right of the track info
-        room = min(self.w, 100) if stacked else self.w  # across a wide window: the cover beside the text
-        if self.head < 6 or room - self.art - 2 < 42:
+        self.art = -(-(self.head - 1) * ch // cw)  # columns for a square cover, at the right edge
+        if self.head < 6 or self.w - self.art - 2 < 42:
             self.art = 0
-        self.text = room - (self.art + 2 if self.art else 0)
+        self.text = self.w - (self.art + 2 if self.art else 0)
         self.half = (
             max(0, (self.rows - self.head - 4) // 2) if band else 0
         )  # band rows above / below its centre line

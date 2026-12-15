@@ -522,6 +522,8 @@ class Parts(unittest.TestCase):
             self.assertEqual(none.rows, none.head + 3)  # the info, a rule, a blank line, the keys
             self.assertEqual(none.box[1] + none.box[3] - 1, size[1])  # and down to the bottom
             self.assertGreater(none.box[2] * none.box[3], band.box[2] * band.box[3], size)
+            if none.art:  # the cover ends where the rules do, however wide the window
+                self.assertEqual(none.text + 2 + none.art, none.w, size)
             p = {"Metadata": {"xesam:title": "T" * 300, "mpris:length": 10**8}, "Volume": 1.0}
             for l in app.info("a.b.c.d", p, 5, none, None)[0][1:]:
                 self.assertLessEqual(common.width(app.ANSI.sub("", l)), none.text)

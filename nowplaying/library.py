@@ -14,7 +14,7 @@ import time
 import urllib.parse
 from collections import ChainMap
 
-from .common import cell, clean, fetch, load_text, mmss, save_text, spotify_dirs, width
+from .common import cell, clean, debug, fetch, load_text, mmss, save_text, spotify_dirs, width
 from .online import Web
 from .protobuf import fields, sub, track_id
 from .search import Local
@@ -121,6 +121,7 @@ class Library:
         self.lists, self.links, self.failed = {}, {}, {}
         self.wake = threading.Event()
         self.blocked = set()  # like local.gone, but learned from the web
+        self.saving = threading.Lock()
         try:
             self.own.update(json.loads(load_text("tracks.json")))
         except ValueError:
@@ -153,6 +154,7 @@ class Library:
         try:
             return fn()
         except Exception:
+            debug("looking up " + str(key))
             self.failed[key] = time.monotonic()
             return None
 
@@ -200,7 +202,11 @@ class Library:
             self.links[tid] = got
         return self.links[tid]
 
-    def save(self):
+    def save(self):  # one at a time: several lookups may finish together
+        with self.saving:
+            self.save_now()
+
+    def save_now(self):
         try:
             save_text("tracks.json", json.dumps(dict(list(self.own.items())[-20000:])))
         except RuntimeError:
@@ -285,7 +291,7 @@ class Library:
                     last = key
                 self.titles()
             except Exception:
-                pass  # undocumented formats can change: keep the pane alive
+                debug("the library")  # undocumented formats can change: keep the pane alive
 
     def refresh(self, tid, ctx, late=True):
         views = []
@@ -400,8 +406,9 @@ class Pane:
         self.rows = []
         self.h = 1
         self.sw = 0
-        self.found = []
+        self.found = []  # the search's rows, and the (query, library version) they were made for
         self.made = None
+        self.hunt = None  # wakes the thread that searches
         self.cache = {}
         self.web = Web(self.lib)
         self.trail = []  # online pages opened from search: [page, title, sel, top]
@@ -456,26 +463,44 @@ class Pane:
             None,
         )
 
-    def results(self):  # rows of the search screen
+    def results(self):  # rows of the search screen: those of the last search that finished
         if self.trail:
             return self.trail[-1][0]["rows"]
-        key = (self.query, self.local.version)
-        if key != self.made:
-            q = self.query.strip()
-            got = self.local.search(q)
-            self.found = [dict(kind="online", name="Search all of Spotify for “%s”" % q)] if q else []
-            if got["fixed"]:
-                self.found.append(dict(kind="head", name="showing “%s”" % got["fixed"]))
-            for label, rows in (
-                ("artists", [dict(a, kind="artist", info="") for a in got["artists"]]),
-                ("albums", [dict(r, kind="album", year="") for r in got["albums"]]),
-                ("playlists", [dict(e, depth=0) for e in got["lists"]]),
-                ("songs", [dict(kind="track", id=i) for i in got["songs"]]),
-            ):
-                if rows:
-                    self.found += [dict(kind="head", name=label)] + rows
-            self.made = key
+        if (self.query, self.local.version) != self.made:
+            # a big library takes up to a second to search: a thread does it, the screen keeps moving
+            if not self.hunt:
+                self.hunt = threading.Event()
+                threading.Thread(target=self.hunting, daemon=True).start()
+            self.hunt.set()
         return self.found
+
+    def hunting(self):  # searches for the newest query, until no newer one has been typed
+        while True:
+            self.hunt.wait()
+            self.hunt.clear()
+            key = (self.query, self.local.version)
+            if key == self.made:
+                continue
+            try:
+                self.found, self.made = self.search(key[0].strip()), key
+            except Exception:
+                debug("search")
+                self.made = key
+
+    def search(self, q):
+        got = self.local.search(q)
+        found = [dict(kind="online", name="Search all of Spotify for “%s”" % q)] if q else []
+        if got["fixed"]:
+            found.append(dict(kind="head", name="showing “%s”" % got["fixed"]))
+        for label, rows in (
+            ("artists", [dict(a, kind="artist", info="") for a in got["artists"]]),
+            ("albums", [dict(r, kind="album", year="") for r in got["albums"]]),
+            ("playlists", [dict(e, depth=0) for e in got["lists"]]),
+            ("songs", [dict(kind="track", id=i) for i in got["songs"]]),
+        ):
+            if rows:
+                found += [dict(kind="head", name=label)] + rows
+        return found
 
     def track(self, tid, title):
         if tid == self.cur:
@@ -674,6 +699,11 @@ class Pane:
         self.smade = None
         self.side()
 
+    def stop_typing(self):  # the pane went out of sight
+        if self.typing == "side":
+            self.clear_side()
+        self.typing = None
+
     def type_key(self, k):
         t = self.typing
         if k in ("up", "down"):
@@ -776,7 +806,7 @@ class Pane:
             self.mode == "search" and self.start(opening=True)
         elif k == "enter":
             self.start()
-        elif k == "queue":
+        elif k in ("queue", "e"):  # shift+enter, which many terminals send as a plain enter
             self.say("pick a song on the right to queue it") if left else self.enqueue()
         elif k == "o":
             if left and self.side() and self.side()[self.ssel]["kind"] == "folder":
@@ -1019,6 +1049,7 @@ class Pane:
             len(self.trail),
             self.trail and id(self.trail[-1][0]),
             self.web.version,
+            self.made,
             self.queue.version,
         )
         hit = self.cache.get("main")
@@ -1143,17 +1174,17 @@ class Pane:
             return "l open   o play it   / filter   3 search   1 playing now"
         if self.mode == "search" and self.trail:
             return (
-                "h back   l open   ⏎ play   ⇧⏎ queue"
+                "h back   l open   ⏎ play   e queue"
                 + ("   o play album" if self.trail[-1][0].get("uri") else "")
                 + "   / new search"
             )
         if self.mode == "queue":
-            return "h library   ⏎ play now   ⇧⏎ take out"
+            return "h library   ⏎ play now   e take out"
         more = ""
         if self.mode == "now" and len(self.lib.views) > 1:
             more = "   a album/artist"
         return (
-            "h library   ⏎ play   ⇧⏎ queue   / "
+            "h library   ⏎ play   e queue   / "
             + ("edit" if self.mode == "search" else "find   3 search")
             + (more or ("   1 playing now" if self.mode != "now" else ""))
         )

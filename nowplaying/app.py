@@ -30,7 +30,7 @@ from .designs import (
 )
 from .extras import Cover, Lyrics, cell_size, reader
 from .library import Pane
-from .player import Clock, Player, backend, pick, playing_id, problem
+from .player import Clock, Player, backend, is_spotify, pick, playing_id, problem
 from .theme import detect, recall, theme
 
 
@@ -276,6 +276,12 @@ def read_keys(fd):  # names, characters, or ('mouse', button, col, row)
 
 
 # ---- the program ----
+# alternate screen, no cursor, no line wrap, mouse reports, keyboard protocol; and back. The protocol last:
+# the alternate screen keeps its own, which goes when it does
+SCREEN_ON = "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h" + PROTOCOL_ON
+SCREEN_OFF = R + PROTOCOL_OFF + "\x1b[?7h\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l"
+
+
 class App:
     TICK = 0.1  # seconds between looks when no spectrum frame arrives
 
@@ -301,7 +307,7 @@ class App:
         self.bars = {}
 
     def listing(self):
-        return self.show and "spotify" in (self.player.cur[0] or "")
+        return self.show and is_spotify(self.player.cur[0])
 
     def set_view(self, name):
         self.view = name
@@ -313,6 +319,8 @@ class App:
         self.listed = self.listing()
         self.band = self.view if self.view != "wave" else "wave" if self.spectrum else None
         self.lay = lay = Layout(self.band, self.listed)
+        if not lay.box:
+            self.pane.stop_typing()  # or what was typed would reach the player's keys: q, space, n…
         if self.cava:
             self.cava.stop()
             self.cava = None
@@ -364,7 +372,7 @@ class App:
         elif k in ("q", "Q"):
             self.quit = True
         elif k in ("\\", "|", "v") and self.spectrum:
-            if self.view == "wave":
+            if self.view == "wave" and k != "v":
                 self.design = (self.design + (-1 if k == "|" else 1)) % len(DESIGNS)
                 save_text("design", DESIGNS[self.design]["name"])
             self.set_view("wave")
@@ -399,7 +407,7 @@ class App:
             length = (m.get("mpris:length") or 0) / 1e6
             if length:
                 secs = min(secs, length)
-            if "spotify" in svc:
+            if is_spotify(svc):
                 self.pane.queue.tick(
                     playing_id(p),
                     length - secs if length else 1e9,
@@ -463,8 +471,8 @@ class App:
                 drawn = now
 
     def run(self):
-        fd = sys.stdin.fileno()
-        old = termios.tcgetattr(fd)
+        fd = self.fd = sys.stdin.fileno()
+        self.old = termios.tcgetattr(fd)
 
         def resized(*_):
             self.dirty = True
@@ -475,9 +483,9 @@ class App:
         signal.signal(signal.SIGWINCH, resized)
         for s in (signal.SIGTERM, signal.SIGHUP):
             signal.signal(s, leave)
+        signal.signal(signal.SIGTSTP, self.suspend)
         self.player.start()
-        # the protocol last: the alternate screen keeps its own, which goes when it does
-        sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h" + PROTOCOL_ON)
+        sys.stdout.write(SCREEN_ON)
         try:
             tty.setcbreak(fd)
             detect(fd)
@@ -488,13 +496,29 @@ class App:
         finally:
             if self.cava:
                 self.cava.stop()
-            try:  # fails harmlessly if the window is already gone
-                termios.tcsetattr(fd, termios.TCSADRAIN, old)
-                self.cover.clear()
-                sys.stdout.write(R + PROTOCOL_OFF + "\x1b[?7h\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l")
-                sys.stdout.flush()
-            except (OSError, termios.error):
-                pass
+            self.restore()
+
+    def restore(self):  # the terminal as it was before
+        try:  # fails harmlessly if the window is already gone
+            termios.tcsetattr(self.fd, termios.TCSADRAIN, self.old)
+            self.cover.clear()
+            sys.stdout.write(SCREEN_OFF)
+            sys.stdout.flush()
+        except (OSError, termios.error):
+            pass
+
+    def suspend(self, *_):  # ctrl+z: give the terminal back as it was, and take it again after fg
+        self.restore()
+        signal.signal(signal.SIGTSTP, signal.SIG_DFL)
+        os.kill(os.getpid(), signal.SIGTSTP)  # stopped here until fg
+        signal.signal(signal.SIGTSTP, self.suspend)
+        try:
+            tty.setcbreak(self.fd)
+            sys.stdout.write(SCREEN_ON)
+            sys.stdout.flush()
+        except (OSError, termios.error):
+            pass
+        self.dirty = True  # draw it all again
 
 
 def once(what):  # one line for fastfetch: 'track' or 'bar'. Empty if nothing is playing.
@@ -527,6 +551,15 @@ def once(what):  # one line for fastfetch: 'track' or 'bar'. Empty if nothing is
     )
 
 
+def version():  # with the commit it was installed from, which install.sh notes in build.txt
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "build.txt")) as f:
+            build = f.read().strip()
+    except OSError:
+        build = ""
+    return __version__ + (" (%s)" % build if build else "")
+
+
 USAGE = """usage: nowplaying [option]
 
   (no option)         open the player
@@ -551,6 +584,7 @@ def check():
     )
     svc = pick()[0]
     rows = (
+        ("nowplaying", version(), ""),
         backend.found(),
         *(() if MAC else (("cava", cava.available(), cava.HINT),)),  # no spectrum on macOS
         ("covers", reader(), "pip install Pillow, or your package manager's python3-pillow"),
@@ -579,7 +613,7 @@ def main(args=None):
     elif args == ["--check"]:
         check()
     elif args == ["--version"]:
-        print("nowplaying", __version__)
+        print("nowplaying", version())
     elif args[0] in ("-h", "--help"):
         print(USAGE, end="")
     else:

@@ -23,7 +23,7 @@ import urllib.error
 import urllib.parse
 from bisect import bisect_right
 
-from .common import MAC, cell, clean, fetch, wrap
+from .common import AGENT, MAC, cell, clean, debug, fetch, wrap
 
 try:
     from PIL import Image
@@ -173,6 +173,7 @@ class Cover:
             self.images[url] = im
             self.failed.pop(url, None)
         except Exception:
+            debug("cover " + url)
             self.failed[url] = time.monotonic()
         finally:
             self.busy.discard(url)
@@ -190,6 +191,7 @@ class Cover:
                 self.ready.pop(next(iter(self.ready)))
             self.ready[key] = data
         except Exception:
+            debug("cover picture")
             self.failed[url] = time.monotonic()
         finally:
             self.busy.discard(key)
@@ -299,18 +301,17 @@ class Lyrics:
 
         def ask(path, **q):
             return json.loads(
-                fetch(
-                    "https://lrclib.net/api/" + path + "?" + urllib.parse.urlencode(q), 4 << 20, "nowplaying"
-                )
+                fetch("https://lrclib.net/api/" + path + "?" + urllib.parse.urlencode(q), 4 << 20, AGENT)
             )
 
         try:
             got = None
-            try:
-                got = ask("get", track_name=title, artist_name=artist, album_name=album, duration=secs)
-            except urllib.error.HTTPError as e:
-                if e.code != 404:
-                    raise
+            if secs:  # 'get' needs the length (it answers 400 to 0): without one, only the search can help
+                try:
+                    got = ask("get", track_name=title, artist_name=artist, album_name=album, duration=secs)
+                except urllib.error.HTTPError as e:
+                    if e.code != 404:
+                        raise
             if got and got.get("instrumental"):
                 self.store[key] = "Instrumental"
                 return
@@ -318,19 +319,29 @@ class Lyrics:
                 near = [
                     g
                     for g in ask("search", track_name=title, artist_name=artist)
-                    if abs((g.get("duration") or 0) - secs) <= 3
+                    if not secs or abs((g.get("duration") or 0) - secs) <= 3
                 ]
                 near.sort(key=lambda g: not g.get("syncedLyrics"))
                 got = next(iter(near), None) if not got or (near and near[0].get("syncedLyrics")) else got
             self.store[key] = (got and parse(got)) or "No lyrics for this track"
+        except urllib.error.HTTPError as e:
+            # the question itself was refused (not just 'too many'): asking again won't help
+            if 400 <= e.code < 500 and e.code != 429:
+                self.store[key] = "No lyrics for this track"
+            else:
+                self.failed(key, "lyrics")
         except Exception:
-            self.store[key] = "Could not reach lrclib.net"
+            self.failed(key, "lyrics")
 
-            def retry():
-                time.sleep(20)
-                self.store.pop(key, None)
+    def failed(self, key, what):
+        debug(what)
+        self.store[key] = "Could not reach lrclib.net"
 
-            threading.Thread(target=retry, daemon=True).start()
+        def retry():
+            time.sleep(20)
+            self.store.pop(key, None)
+
+        threading.Thread(target=retry, daemon=True).start()
 
     def move(self, d):
         self.off += d  # scrolls lyrics that have no timings

@@ -53,7 +53,7 @@ cd SpotifyNowPlayingTUI
 ./install.sh
 ```
 
-This installs for your user only, into `~/.local`. Run it again after `git pull` to update; `./install.sh --remove` uninstalls.
+This installs for your user only, into `~/.local`. Run it again after `git pull` to update; `./install.sh --remove` uninstalls. To use pipx instead: `pipx install --system-site-packages .`, so that it finds your distribution's PyGObject.
 
 The command is `nowplaying`. If something is missing, `nowplaying --check` shows what was found. The library needs a window of at least 100 columns or 30 rows.
 
@@ -71,13 +71,13 @@ The command is `nowplaying`. If something is missing, `nowplaying --check` shows
 | `h` `j` `k` `l`, arrows | move; `h` / `l` also close and open folders |
 | `g` `G` | top / bottom of the list |
 | `enter` | play the song, open the artist or album |
-| `shift+enter` | queue the song, again to take it out |
+| `e`, `shift+enter` | queue the song, again to take it out |
 | `o` | play the whole list |
 | `1` `2` `3` | playing now / playlists / search |
 | `/` | find in this list |
 | `a` | playlist, album, artist of the current song |
 | `0` | hide or show the library |
-| `q` | quit |
+| `q` | quit (`ctrl+z` suspends, as anywhere) |
 
 To search everything, press `3`, type, then `enter`. The mouse works too: click, scroll, or click on the time and volume bars.
 
@@ -132,6 +132,8 @@ Your library stays on your computer, in `~/.cache/nowplaying-*`. These services 
 python3 -m unittest        # uses a fake player, never touches your music or the network
 ruff check . && ruff format --check .
 ```
+
+When something does not work, `NOWPLAYING_DEBUG=1 nowplaying` writes what went wrong to `~/.cache/nowplaying-debug.log`.
 
 ## Licence
 

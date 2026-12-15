@@ -9,7 +9,7 @@ import threading
 import time
 from collections import Counter
 
-from .common import cache_path, fold, norm
+from .common import cache_path, debug, fold, norm
 
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))  # the folder the package is in
 
@@ -47,17 +47,19 @@ class Local:
         try:
             if not self.version:
                 self.take()
-            subprocess.run(
+            done = subprocess.run(
                 [sys.executable, "-m", "nowplaying.spotify_db"],
                 cwd=ROOT,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
                 timeout=120,
             )
+            if done.returncode:
+                debug("reading the Spotify database: " + done.stderr.decode(errors="replace").strip())
             self.take()
         except Exception:
-            pass
+            debug("the library")
         finally:
             self.state = "ready" if self.version else "missing"
             self.read = time.monotonic()
@@ -199,21 +201,26 @@ class Local:
                 if len(ids) == 300:
                     break
         tight = q.replace(" ", "")
-        people = [
-            (
-                (k == q or k.replace(" ", "") == tight) * 10**6 + (k.startswith(q)) * 1000 + a["weight"],
-                a["name"],
-                a,
-            )
-            for k, a in self.artists.items()
-            if hit(" " + k) or (len(tight) > 3 and k.replace(" ", "") == tight)
-        ]
+        people = []
+        for k, a in self.artists.items():
+            t, every = " " + k, True
+            for w in words:
+                if w not in t:
+                    every = False
+                    break
+            if every or (len(tight) > 3 and k.replace(" ", "") == tight):
+                score = (k == q or k.replace(" ", "") == tight) * 10**6 + k.startswith(q) * 1000 + a["weight"]
+                people.append((score, a["name"], a))
         people.sort(key=lambda p: -p[0])
         exact = people and people[0][0] >= 10**6
         discs = []
         for r in self.releases.values():
-            if hit(r["text"]):
-                name, who = r["text"].split("|")
+            t = r["text"]
+            for w in words:
+                if w not in t:
+                    break
+            else:
+                name, who = t.split("|")
                 score = (
                     100
                     if name == whole

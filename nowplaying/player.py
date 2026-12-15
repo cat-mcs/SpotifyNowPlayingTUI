@@ -7,7 +7,7 @@ import queue
 import threading
 import time
 
-from .common import MAC
+from .common import MAC, debug
 
 if MAC:
     from . import mac as backend
@@ -35,6 +35,10 @@ def problem():  # why no player can be reached, for the screen; None if nothing 
     return backend.problem()
 
 
+def is_spotify(svc):  # the Spotify app itself: not spotifyd and other clients that also have it in their name
+    return (svc or "").split(".")[3:4] == ["spotify"]
+
+
 def props(svc):
     out = call(svc, PROPS, "GetAll", "(s)", IFACE)
     return {"Metadata": {}, **out[0], "read_at": time.monotonic()} if out else None
@@ -47,7 +51,7 @@ def pick():  # the player to show: one that's playing, then Spotify
         p = props(svc)
         if not p:
             continue
-        score = (p.get("PlaybackStatus") == "Playing") * 2 + ("spotify" in svc)
+        score = (p.get("PlaybackStatus") == "Playing") * 2 + is_spotify(svc)
         if best is None or score > best[0]:
             best = score, svc, p
     return best[1:] if best else (None, None)
@@ -113,7 +117,7 @@ class Player:
                 if cur[0]:
                     self.keep_repeat(*cur)
             except Exception:
-                pass  # never let this stop the updates
+                debug("following the player")  # never let this stop the updates
             self.poke.wait(1)
             self.poke.clear()
             time.sleep(0.02)  # changes come in bursts
@@ -138,7 +142,7 @@ class Player:
         loop = p.get("LoopStatus")
         if song != self.song:
             self.song, self.song_at = song, now
-        if "spotify" not in svc or "LoopStatus" in self.pending:
+        if not is_spotify(svc) or "LoopStatus" in self.pending:
             self.loop_song = None
             return  # just changed with r
         if loop == "Track":
@@ -158,7 +162,7 @@ class Player:
             try:
                 job()
             except Exception:
-                pass
+                debug("a control")
             self.poke.set()
 
     def set(self, svc, name, sig, v):
@@ -228,7 +232,7 @@ class Player:
             self.open(
                 svc, me, first if not tid and first and not want else tid, context, following and not want
             )
-            if "spotify" in svc:
+            if is_spotify(svc):
                 self.hold_shuffle(svc, me, want)
 
         threading.Thread(target=run, daemon=True).start()

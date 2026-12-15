@@ -3,11 +3,18 @@
 import os
 import re
 import sys
+import tempfile
+import time
+import traceback
 import unicodedata
 import urllib.request
 
+from . import __version__
+
 MAC = sys.platform == "darwin"  # the one place that asks: everything else goes by this
 CACHE_DIR = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+# for the services that ask to be told who is calling (lrclib.net, MusicBrainz)
+AGENT = "SpotifyNowPlayingTUI/%s ( https://github.com/cat-mcs/SpotifyNowPlayingTUI )" % __version__
 
 
 def cache_path(name):
@@ -34,15 +41,35 @@ def load_text(name):
 
 
 def save_text(name, text):  # whole file or nothing; readable by the user only
-    path = cache_path(name)
+    # each save writes its own temporary file (mkstemp makes it 0600), so saves from several threads or
+    # several copies of nowplaying never write into one another's
+    tmp = None
     try:
         os.makedirs(CACHE_DIR, exist_ok=True)
-        with open(os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        fd, tmp = tempfile.mkstemp(prefix="nowplaying-%s." % name, suffix=".tmp", dir=CACHE_DIR)
+        with open(fd, "w") as f:
             f.write(text)
-        os.replace(path + ".tmp", path)
+        os.replace(tmp, cache_path(name))
         return True
     except OSError:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
         return False
+
+
+def debug(what):  # with NOWPLAYING_DEBUG=1: what went wrong, and where, in ~/.cache/nowplaying-debug.log
+    if not os.environ.get("NOWPLAYING_DEBUG"):
+        return
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        fd = os.open(cache_path("debug.log"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with open(fd, "a") as f:
+            f.write("%s %s\n%s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), what, traceback.format_exc()))
+    except OSError:
+        pass
 
 
 def fetch(url, limit=20 << 20, agent="Mozilla/5.0"):

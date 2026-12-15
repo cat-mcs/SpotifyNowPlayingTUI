@@ -1,9 +1,16 @@
 name: tests
+# Pushes to main, and pull requests: a branch with a pull request is tested once per commit, not twice.
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
+# a newer push to the same branch or pull request makes the older run pointless: stop it
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 jobs:
   test:
     strategy:

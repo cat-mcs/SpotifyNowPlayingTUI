@@ -4,20 +4,21 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nowplaying"
-description = "Now-playing pane for the Linux terminal: spectrum, synced lyrics, cover art and your Spotify library, without a login"
+description = "Now-playing pane for the terminal on Linux and macOS: synced lyrics, cover art, your Spotify library and (on Linux) a spectrum, without a login"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.9"
 license = { text = "MIT" }
 authors = [{ name = "cat-mcs" }]
-keywords = ["mpris", "spotify", "terminal", "tui", "cava", "lyrics", "visualizer"]
+keywords = ["mpris", "spotify", "terminal", "tui", "macos", "cava", "lyrics", "visualizer"]
 classifiers = [
     "Environment :: Console",
     "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
     "Topic :: Multimedia :: Sound/Audio :: Players",
 ]
-dependencies = ["PyGObject"]
+dependencies = ["PyGObject; sys_platform != 'darwin'"]  # macOS needs nothing beyond Python
 dynamic = ["version"]
 
 [project.optional-dependencies]
@@ -34,7 +35,7 @@ version = { attr = "nowplaying.__version__" }
 
 [tool.ruff]
 line-length = 110
-target-version = "py310"
+target-version = "py39"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I"]

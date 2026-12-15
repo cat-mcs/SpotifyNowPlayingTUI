@@ -2,9 +2,11 @@
 
 import os
 import re
+import sys
 import unicodedata
 import urllib.request
 
+MAC = sys.platform == "darwin"  # the one place that asks: everything else goes by this
 CACHE_DIR = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
 
 
@@ -12,13 +14,14 @@ def cache_path(name):
     return os.path.join(CACHE_DIR, "nowplaying-" + name)
 
 
-def spotify_dirs():  # where the Spotify app keeps its files: Flatpak, normal package, Snap
+def spotify_dirs():  # where the Spotify app keeps its files: Flatpak, normal package, Snap, macOS
     home = os.path.expanduser("~")
     return [
         home + "/.var/app/com.spotify.Client/cache/spotify",
         os.path.join(CACHE_DIR, "spotify"),
         home + "/snap/spotify/common/.cache/spotify",
         home + "/snap/spotify/current/.cache/spotify",
+        home + "/Library/Application Support/Spotify/PersistentCache",
     ]
 
 
@@ -77,6 +80,24 @@ def fit(s, w):  # cut to at most w terminal cells
         out.append(c)
         n += cw(c)
     return "".join(out) + "…" if w > 0 else ""
+
+
+def clip(s, w):  # cut text that has colour codes in it to at most w cells; the codes all stay
+    out, n = [], 0
+    for m in CODE.finditer(s):
+        if m[1]:
+            out.append(m[1])
+            continue
+        n += cw(m[2])
+        if n > w:
+            continue
+        out.append(m[2])
+    return "".join(out)
+
+
+CODE = re.compile(
+    r"(\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b_[^\x1b]*\x1b\\)|([\s\S])"
+)
 
 
 def cell(s, w):  # cut or pad to exactly w terminal cells

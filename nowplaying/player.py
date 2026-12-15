@@ -1,4 +1,5 @@
-"""The music player, over D-Bus (MPRIS): what is playing, the controls, and starting a song from a list.
+"""The music player, in MPRIS terms: what is playing, the controls, and starting a song from a list.
+On Linux that goes over D-Bus (dbus.py), on macOS over Apple events (mac.py); both answer the same questions.
 Nothing here blocks the drawing loop: every call to the player is made from a thread of this module.
 """
 
@@ -6,20 +7,32 @@ import queue
 import threading
 import time
 
-from gi.repository import Gio, GLib
+from .common import MAC
+
+if MAC:
+    from . import mac as backend
+else:
+    from . import dbus as backend
 
 OBJ, IFACE = "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player"
 PROPS, PREFIX = "org.freedesktop.DBus.Properties", "org.mpris.MediaPlayer2."
+LOOPS = ["None", "Playlist", "Track"]  # the order r goes through them
+
+
+class Value:  # a D-Bus variant: its type and value
+    def __init__(self, sig, v):
+        self.sig, self.v = sig, v
+
+    def unpack(self):
+        return self.v
 
 
 def call(svc, iface, method, sig=None, *args, path=OBJ):  # the answer as a tuple, or None if it failed
-    try:
-        bus = Gio.bus_get_sync(Gio.BusType.SESSION)
-        return bus.call_sync(
-            svc, path, iface, method, GLib.Variant(sig, args) if sig else None, None, 0, 2000, None
-        ).unpack()
-    except GLib.Error:
-        return None
+    return backend.call(svc, iface, method, sig, *args, path=path)
+
+
+def problem():  # why no player can be reached, for the screen; None if nothing is wrong
+    return backend.problem()
 
 
 def props(svc):
@@ -88,27 +101,10 @@ class Player:
 
     # ---- following the player ----
     def listen(self):  # the player announces changes: look at once instead of within a second
-        ctx = GLib.MainContext.new()
-        ctx.push_thread_default()
         try:
-            bus = Gio.bus_get_sync(Gio.BusType.SESSION)
-        except GLib.Error:
-            return  # the once-a-second look still works
-
-        def changed(*_):
-            self.poke.set()
-
-        bus.signal_subscribe(None, None, None, OBJ, None, 0, changed)
-        bus.signal_subscribe(
-            "org.freedesktop.DBus",
-            None,
-            "NameOwnerChanged",
-            None,
-            "org.mpris.MediaPlayer2",
-            Gio.DBusSignalFlags.MATCH_ARG0_NAMESPACE,
-            changed,
-        )
-        GLib.MainLoop.new(ctx, False).run()
+            backend.listen(self.poke.set)
+        except Exception:
+            pass  # the once-a-second look still works
 
     def watch(self):
         while True:
@@ -167,7 +163,7 @@ class Player:
 
     def set(self, svc, name, sig, v):
         self.pending[name] = v, time.monotonic() + self.HOLD
-        call(svc, PROPS, "Set", "(ssv)", IFACE, name, GLib.Variant(sig, v))
+        call(svc, PROPS, "Set", "(ssv)", IFACE, name, Value(sig, v))
 
     def control(self, method):  # PlayPause, Next, Previous
         svc = self.cur[0]
@@ -196,10 +192,10 @@ class Player:
         elif k == "z":
             self.put("Shuffle", "b", not now("Shuffle", False))
         else:
+            modes = [m for m in LOOPS if m in (p.get("LoopModes") or LOOPS)]
+            was = now("LoopStatus", "None")
             self.put(
-                "LoopStatus",
-                "s",
-                {"None": "Playlist", "Playlist": "Track"}.get(now("LoopStatus", "None"), "None"),
+                "LoopStatus", "s", modes[(modes.index(was) + 1) % len(modes)] if was in modes else "None"
             )
 
     def volume(self, v):

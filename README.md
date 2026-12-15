@@ -1,13 +1,13 @@
 # SpotifyNowPlayingTUI
 
-A now-playing pane for the Linux terminal: live spectrum, synced lyrics, cover art and your Spotify library. It works with the Spotify app you already have running, so there is no login, no API key and no developer account.
+A now-playing pane for the terminal, on Linux and macOS: synced lyrics, cover art, your Spotify library and, on Linux, a live spectrum. It works with the Spotify app you already have running, so there is no login, no API key and no developer account.
 
 ![nowplaying beside a playlist, with one song queued](docs/screenshot.png)
 
 ## Features
 
-- **Any player** that supports MPRIS (Spotify, Firefox, VLC, mpv, …): track info, seek, volume, shuffle, repeat
-- **Spectrum** in four styles, drawn from what your speakers are playing
+- **Any player** that supports MPRIS on Linux (Spotify, Firefox, VLC, mpv, …), and Spotify or Music on macOS: track info, seek, volume, shuffle, repeat
+- **Spectrum** in four styles, drawn from what your speakers are playing (Linux only)
 - **Synced lyrics** from [lrclib.net](https://lrclib.net)
 - **Cover art**, sharp in terminals with the kitty graphics protocol and as coloured blocks elsewhere
 
@@ -22,17 +22,28 @@ It takes its colours from your terminal's theme, light or dark, spectrum include
 
 ## Requirements
 
-- Linux, Python 3.10 or newer, and PyGObject
+- Python 3.9 or newer
+- A [Nerd Font](https://www.nerdfonts.com) for the icons
+- For the library: the official Spotify desktop app
+
+### Linux
+
+- PyGObject, to talk to the player
 - [cava](https://github.com/karlstav/cava) for the spectrum (PipeWire or PulseAudio)
 - Pillow for covers
-- A [Nerd Font](https://www.nerdfonts.com) for the icons
-- For the library: the official Spotify desktop app (Flatpak, distribution package or Snap)
+- Spotify as Flatpak, distribution package or Snap
 
 | Distribution | Command |
 |---|---|
 | Fedora | `sudo dnf install python3-gobject python3-pillow cava` |
 | Debian, Ubuntu | `sudo apt install python3-gi python3-pil cava` |
 | Arch | `sudo pacman -S python-gobject python-pillow cava` |
+
+### macOS
+
+Nothing beyond Python: the one from the Command Line Tools (`xcode-select --install`) will do, or Homebrew's. Covers are read with `sips`, which comes with macOS, or with Pillow if it is installed.
+
+The first time, macOS asks whether your terminal may control Spotify (or Music). Allow it; to change your mind later, see System Settings › Privacy & Security › Automation. There is no spectrum on macOS.
 
 ## Install
 
@@ -55,8 +66,8 @@ The command is `nowplaying`. If something is missing, `nowplaying --check` shows
 | `,` `.` | back / forward 5 seconds |
 | `-` `=` | volume |
 | `z` `r` | shuffle / repeat |
-| `v` `y` | spectrum / lyrics |
-| `\` `\|` | next / previous spectrum style |
+| `v` `y` | spectrum (Linux) / lyrics |
+| `\` `\|` | next / previous spectrum style (Linux) |
 | `h` `j` `k` `l`, arrows | move; `h` / `l` also close and open folders |
 | `g` `G` | top / bottom of the list |
 | `enter` | play the song, open the artist or album |
@@ -85,8 +96,10 @@ To pick one yourself, set `NOWPLAYING_THEME` to `mocha`, `macchiato`, `frappe` o
 | File | Job |
 |---|---|
 | `app.py` | layout, keys, main loop |
-| `player.py` | talks to the player over D-Bus (MPRIS) |
-| `cava.py`, `designs.py` | spectrum data and styles |
+| `player.py` | the player, in MPRIS terms: what is playing, the controls |
+| `dbus.py` | Linux: MPRIS over D-Bus, through PyGObject |
+| `mac.py` | macOS: the same questions as Apple events to Spotify and Music, through `osascript` |
+| `cava.py`, `designs.py` | spectrum data and styles (Linux) |
 | `theme.py` | colours, from the terminal's theme |
 | `extras.py` | cover art and lyrics |
 | `library.py` | the library pane |
@@ -109,7 +122,9 @@ Your library stays on your computer, in `~/.cache/nowplaying-*`. These services 
 - Spotify offers no way to add to its own queue from outside, so the queue lives in nowplaying and only runs while it is open.
 - Long discographies are incomplete: the public pages list only part of them.
 - Choosing a specific song may not work with a free Spotify account; this has not been tested.
-- In daily use on Fedora with PipeWire, Konsole and the Flatpak version of Spotify. The Snap version and PulseAudio are supported but untested.
+- The library is for Spotify only. With Music on macOS, or another player on Linux, there are the controls and lyrics, and the cover where the player gives one.
+- On macOS, Spotify comes to the front whenever it is told to play a song. nowplaying hands the focus straight back, so the window may flicker for a moment.
+- In daily use on Fedora with PipeWire, Konsole and the Flatpak version of Spotify, and on macOS with kitty. The Snap version and PulseAudio are supported but untested.
 
 ## Development
 

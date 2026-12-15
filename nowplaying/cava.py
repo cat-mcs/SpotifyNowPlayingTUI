@@ -6,6 +6,8 @@ import subprocess
 import threading
 import time
 
+from .common import MAC
+
 CONFIG = """[general]
 framerate = 60
 bars = {bars}
@@ -27,8 +29,11 @@ noise_reduction = 70
 """
 
 
-def available():
-    return bool(shutil.which("cava"))
+HINT = "install cava with your package manager"
+
+
+def available():  # never on macOS: cava there hears only a loopback device, not what the speakers play
+    return bool(shutil.which("cava")) and not MAC
 
 
 def runtime(name):

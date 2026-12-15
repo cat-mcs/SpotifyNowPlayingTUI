@@ -418,6 +418,24 @@ class Parts(unittest.TestCase):
             for l in lines[1:]:
                 self.assertLessEqual(common.width(app.ANSI.sub("", l)), lay.text)
 
+    def test_library_grows_without_a_band(
+        self,
+    ):  # lyrics hidden and no spectrum: the info needs only its rows
+        real = app.shutil.get_terminal_size
+        self.addCleanup(setattr, app.shutil, "get_terminal_size", real)
+        for size in ((130, 40), (90, 32), (220, 60), (100, 28)):
+            app.shutil.get_terminal_size = lambda: size
+            band, none = app.Layout("lyrics", True), app.Layout(None, True)
+            self.assertEqual((none.box[0], none.box[2]), (3, size[0] - 4), size)  # underneath, all the width
+            self.assertEqual(none.rows, none.head + 3)  # the info, a rule, a blank line, the keys
+            self.assertEqual(none.box[1] + none.box[3] - 1, size[1])  # and down to the bottom
+            self.assertGreater(none.box[2] * none.box[3], band.box[2] * band.box[3], size)
+            p = {"Metadata": {"xesam:title": "T" * 300, "mpris:length": 10**8}, "Volume": 1.0}
+            for l in app.info("a.b.c.d", p, 5, none, None)[0][1:]:
+                self.assertLessEqual(common.width(app.ANSI.sub("", l)), none.text)
+        app.shutil.get_terminal_size = lambda: (150, 24)  # too short to stack: beside it, as before
+        self.assertTrue(app.Layout(None, True).side)
+
     def test_theme(self):
         self.addCleanup(theme.theme.use, theme.catppuccin("mocha"))
         reply = b"\x1b]4;5;rgb:d3/36/82\x07\x1b]10;rgb:8383/9494/9696\x1b\\\x1b]11;rgb:0000/2b2b/3636\x07\x1b[?62;4c"

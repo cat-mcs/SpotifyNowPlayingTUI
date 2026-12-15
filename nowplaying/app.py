@@ -60,7 +60,14 @@ class Layout:
         cols, full = shutil.get_terminal_size()
         self.cols, self.full = cols, full = cols or 80, full or 24  # some consoles report 0 x 0
         self.rows, self.w, self.box = full, max(20, cols - 4), None
-        if listing and cols >= 100 and full >= 12:  # wide: library on the right
+        # No band (lyrics hidden, and no spectrum): the track info needs only its own rows, so it goes across
+        # the top and the library takes the rest of the window. Too short for that: beside it, as usual.
+        stacked = listing and not band and full >= 28 and cols >= 44
+        if stacked:
+            head = 11 if full >= 50 else 9 if full >= 36 else 6
+            self.rows = head + 3  # the info, a rule, a blank line and the keys
+            self.box = 3, self.rows + 2, self.w, full - self.rows - 1
+        elif listing and cols >= 100 and full >= 12:  # wide: library on the right
             lw = min(110, (cols - 7) * 55 // 100)
             self.w = cols - 7 - lw
             self.box = self.w + 6, 1, lw, full
@@ -68,14 +75,15 @@ class Layout:
             self.rows = max(20, full * 2 // 5)
             self.box = 3, self.rows + 2, self.w, full - self.rows - 1
         self.side = bool(self.box and self.box[1] == 1)
-        self.head = (
-            11 if self.rows >= 40 else 9 if self.rows >= 26 else 6 if self.rows >= 20 else 4
-        )  # short panes drop the status and album rows
+        if not stacked:  # short panes drop the status and album rows
+            head = 11 if self.rows >= 40 else 9 if self.rows >= 26 else 6 if self.rows >= 20 else 4
+        self.head = head
         cw, ch = cell_size()
         self.art = -(-(self.head - 1) * ch // cw)  # columns for a square cover, right of the track info
-        if self.head < 6 or self.w - self.art - 2 < 42:
+        room = min(self.w, 100) if stacked else self.w  # across a wide window: the cover beside the text
+        if self.head < 6 or room - self.art - 2 < 42:
             self.art = 0
-        self.text = self.w - (self.art + 2 if self.art else 0)
+        self.text = room - (self.art + 2 if self.art else 0)
         self.half = (
             max(0, (self.rows - self.head - 4) // 2) if band else 0
         )  # band rows above / below its centre line

@@ -1,15 +1,13 @@
 # SpotifyNowPlayingTUI
 
-A now-playing pane for the terminal, on Linux and macOS: synced lyrics, cover art, your Spotify library and, on Linux, a live spectrum. It works with the Spotify app you already have running, so there is no login, no API key and no developer account.
-
-![nowplaying beside a playlist, with one song queued](docs/screenshot.png)
+Now-playing terminal UI for Linux and macOS: synced lyrics, cover art, Spotify library and audio spectrum. Works with locally installed Spotify, no Spotify API needed.
 
 ## Features
 
-- **Any player** that supports MPRIS on Linux (Spotify, Firefox, VLC, mpv, …), and Spotify or Music on macOS: track info, seek, volume, shuffle, repeat
+- **Any player** that supports MPRIS on Linux and Spotify or Music on macOS: track info, seek, volume, shuffle, repeat
 - **Spectrum** in four styles, drawn from what your speakers are playing (Linux only)
 - **Synced lyrics** from [lrclib.net](https://lrclib.net)
-- **Cover art**, sharp in terminals with the kitty graphics protocol and as coloured blocks elsewhere
+- **Cover art** sharp in terminals with the kitty graphics protocol and pixel art elsewhere
 
 With the Spotify desktop app there is also a library:
 

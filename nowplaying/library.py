@@ -16,6 +16,7 @@ from collections import ChainMap
 
 from .common import cell, clean, debug, fetch, load_text, mmss, save_text, spotify_dirs, width
 from .online import Web
+from .player import alone
 from .protobuf import fields, sub, track_id
 from .search import Local
 from .upnext import UpNext
@@ -375,18 +376,17 @@ class Pane:
         def begin(tid, uri, following):
             first = None
             if not tid:  # a whole list: its first song, for when shuffle is off
-                page = self.trail[-1][0] if self.trail else {}
-                ids = (
-                    self.local.lists.get(uri, ("", ()))[1]
-                    or next((v["ids"] for v in self.lib.views if v["uri"] == uri), ())
-                    or ([r["tid"] for r in page["rows"]] if uri and page.get("uri") == uri else ())
-                )
-                first = next((i for i in ids if not self.lib.gone(i)), None)
+                first = next((i for i in self.songs(uri) if not self.lib.gone(i)), None)
+                if alone(uri) and not self.queue.shuffle:
+                    tid = first
             elif self.lib.gone(tid):
                 self.refused(tid)
                 return
+            if tid and alone(uri):
+                self.queue.follow(uri, self.songs(uri), tid)
+            here = uri is None or uri == self.lib.ctx
             self.lib.started(uri)
-            play(tid, uri, following, first)
+            play(tid, uri, following, first, here)
 
         self.queue = UpNext(begin, self.lib)
         self.play = begin  # (track id or None, context uri, it is simply the next track)
@@ -417,6 +417,15 @@ class Pane:
             self.closed = set(json.loads(load_text("closed.json")))  # folders folded shut, by path
         except (ValueError, TypeError):
             self.closed = set()
+
+    def songs(self, uri):  # the ids of a list's songs, in order, if they are known here
+        page = self.trail[-1][0] if self.trail else {}
+        return (
+            self.local.lists.get(uri, ("", ()))[1]
+            or next((v["ids"] for v in self.lib.views if v["uri"] == uri), ())
+            or ([r["tid"] for r in page["rows"] if r.get("tid")] if uri and page.get("uri") == uri else ())
+            or self.lib.lists.get(uri, (0, ("", ())))[1][1]
+        )
 
     def refused(self, tid):  # Spotify would skip about, or reload the list on another song
         self.notice = (

@@ -142,6 +142,7 @@ Your library stays on your computer, in `~/.cache/nowplaying-*`. These services 
 
 - The library relies on undocumented Spotify files and web pages. A Spotify update can break it; playback controls, spectrum and lyrics do not depend on it.
 - Spotify offers no way to add to its own queue from outside, so the queue lives in nowplaying and only runs while it is open.
+- On Linux, Spotify can't start a chosen song inside Liked Songs, so nowplaying plays the songs after it too. Its own next key (`n`) follows your Liked Songs; the one in Spotify and the media keys do not. Playing the whole list with shuffle on is Spotify's own doing, and works everywhere.
 - Long discographies are incomplete: the public pages list only part of them.
 - Choosing a specific song may not work with a free Spotify account; this has not been tested.
 - The library is for Spotify only. With another player on Linux there are the controls and lyrics, and the cover where the player gives one. With Music on macOS there are the controls and lyrics, but no cover.

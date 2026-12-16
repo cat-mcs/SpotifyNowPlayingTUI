@@ -316,6 +316,7 @@ class App:
             lib.playable,
             self.pane.refused,
         )
+        self.player.songs, self.player.gone = self.pane.songs, lib.gone
         self.design, self.view, self.show = saved_design(), saved_view(), True
         saved = load_text("tint")  # "glow": what the background was called at first
         self.tinting = {"off": "off", "background": "background", "glow": "background"}.get(saved, "cover")

@@ -19,6 +19,13 @@ PROPS, PREFIX = "org.freedesktop.DBus.Properties", "org.mpris.MediaPlayer2."
 LOOPS = ["None", "Playlist", "Track"]  # the order r goes through them
 
 
+def alone(context):
+    """Spotify on Linux can't start a song in Liked Songs (seen in 1.2.95): whatever the address, it loads the song's
+    album, at times on another song. So it is asked for the song alone, and the queue sees to what comes after it.
+    The whole list, opened without a song, does play."""
+    return not MAC and bool(context) and context.endswith(":collection")
+
+
 class Value:  # a D-Bus variant: its type and value
     def __init__(self, sig, v):
         self.sig, self.v = sig, v
@@ -98,6 +105,9 @@ class Player:
         self.same = lambda tid: {tid}  # the ids Spotify may report for a song
         self.playable = lambda tid: True  # may take a moment; only asked when a song does not start
         self.refused = lambda tid: None  # told when a song turns out to be unavailable
+        self.songs = lambda context: []  # the ids of a list's songs, in order, if known
+        self.gone = lambda tid: False  # known to be unavailable
+        self.half = False  # the last request was the first of a pair: Spotify has no list loaded
 
     def start(self):
         for job in (self.watch, self.listen, self.work):
@@ -218,8 +228,8 @@ class Player:
 
     # ---- starting a song ----
     def play(
-        self, tid, context, following, first=None
-    ):  # tid None = the whole context; following = it's the next track
+        self, tid, context, following, first=None, here=True
+    ):  # tid None = the whole context; following = it's the next track; here = Spotify plays from this context
         svc = self.cur[0]
         if not svc:
             return
@@ -229,70 +239,115 @@ class Player:
         def run():
             want = bool(self.wanted("Shuffle", (props(svc) or {}).get("Shuffle")))
             # the whole list, in order: start at its first song
-            self.open(
-                svc, me, first if not tid and first and not want else tid, context, following and not want
-            )
+            song = first if not tid and first and not want else tid
+            self.open(svc, me, song, context, following and not want, here)
             if is_spotify(svc):
                 self.hold_shuffle(svc, me, want)
 
         threading.Thread(target=run, daemon=True).start()
 
-    def open(self, svc, me, tid, context, following):
-        # Spotify ignores the first OpenUri for a track in a context and obeys the second,
-        # if it comes 0.7 s later or more.
+    def ended(self, p):  # Spotify sits at the end of a song that nothing followed: it has nothing loaded
+        n = p.get("Metadata", {}).get("mpris:length") or 0
+        return n > 0 and (p.get("Position") or 0) >= n
+
+    def started(self, svc, me, old, secs, again=True):
+        # wait for another song, or (again) the same one from the top -> its id, or None
+        end = time.monotonic() + secs
+        song, at = playing_id(old), old.get("Position") or 0
+        while time.monotonic() < end and me == self.request:
+            time.sleep(0.1)
+            p = props(svc) or {}
+            now, pos = playing_id(p), p.get("Position") or 0
+            if now and not self.ended(p) and (now != song or (again and pos < at - 1_000_000)):
+                self.poke.set()
+                return now
+            at = max(at, pos)
+        return None
+
+    def open(self, svc, me, tid, context, following, here=True):
         right = self.same(tid) if tid else set()
-
-        def current():
-            return playing_id(props(svc))
-
-        def changed(before, secs):  # wait for another song -> its id, or None
-            end = time.monotonic() + secs
-            while time.monotonic() < end and me == self.request:
-                time.sleep(0.1)
-                now = current()
-                if now and now != before:
-                    self.poke.set()
-                    return now
-            return None
-
         p = props(svc) or {}
-        before = playing_id(p)
-        if tid and before in right:  # already on: from the top
+        sound = here and not self.half and not self.ended(p)  # what plays has its list behind it
+        if tid and sound and playing_id(p) in right:  # already on: from the top
             call(svc, IFACE, "SetPosition", "(ox)", p["Metadata"]["mpris:trackid"], 0)
             if p.get("PlaybackStatus") != "Playing":
                 call(svc, IFACE, "Play")
             self.poke.set()
             return
-        if following and not p.get("Shuffle") and p.get("LoopStatus") != "Track":
+        if (
+            following
+            and sound
+            and not alone(context)
+            and not p.get("Shuffle")
+            and p.get("LoopStatus") != "Track"
+        ):
             call(svc, IFACE, "Next")  # no need to load the playlist again
-            if changed(before, 1.5) in right or me != self.request:
+            if self.started(svc, me, p, 1.5) in right or me != self.request:
                 return
-            before = current()
-        uri = "spotify:track:" + tid if tid else context
-        sends = [uri + "?context=" + context] * 3 + [uri] if tid and context else [uri] * 2
-        missed = 0  # times another song started instead
-        for n, u in enumerate(sends):
+
+        def send(uri, secs, again=True):  # -> the song that starts, or None
+            old = props(svc) or {}
             if me != self.request:
-                return  # a newer pick took over
-            if tid and (missed or n > 1) and not self.playable(tid):
-                self.refused(tid)
-                return  # sending it again only does harm
-            call(svc, IFACE, "OpenUri", "(s)", u)
-            now = changed(before, 0.7 if n == 0 and tid and context else 1.1)
-            if now is None:
-                if missed:
-                    return  # the same other song again: this one can't be had
-                continue
-            if not tid:
+                return None  # a newer pick took over
+            call(svc, IFACE, "OpenUri", "(s)", uri)
+            return self.started(svc, me, old, secs, again)
+
+        if tid and context and not alone(context):
+            if self.open_in_list(svc, me, tid, context, right, send) or me != self.request:
                 return
+            # the song alone is the last resort: nothing would play after it
+            if send(context, 3) or me != self.request:
+                self.half = False
+                return
+        uri = "spotify:track:" + tid if tid else context
+        for _ in range(2):
+            if send(uri, 1.5) or me != self.request:
+                self.half = False
+                return
+
+    def open_in_list(self, svc, me, tid, context, right, send):  # -> True if a song of the list plays
+        """Spotify on Linux (seen in 1.2.95) has three faults here, so where it lands is checked:
+        - the first OpenUri for a song in a list fails and unloads what was loaded; the second, 0.7 s later or
+          more, works. So they go in pairs: to stop after the first leaves nothing to play next.
+        - it counts the unavailable songs, then leaves them out: the song after n of them starts n songs late.
+          So an earlier one is asked for.
+        - with shuffle on, the first place in the list means any song."""
+        ids = self.songs(context)
+        can = [i for i in ids if i in right or not self.gone(i)]
+        want = next((n for n, i in enumerate(can) if i == tid), None)
+        if want is None:
+            want = next((n for n, i in enumerate(can) if i in right), None)
+        ask = None if want is None or MAC else want  # the place to ask for
+        landed = None
+        for tries in range(3):
+            if me != self.request:
+                return False
+            if tries and not self.playable(tid):
+                self.refused(tid)
+                return landed is not None  # asking again only does harm
+            if ask == 0 and (props(svc) or {}).get("Shuffle"):
+                call(svc, PROPS, "Set", "(ssv)", IFACE, "Shuffle", Value("b", False))  # play() puts it back
+                end = time.monotonic() + 2
+                while (props(svc) or {}).get("Shuffle") and time.monotonic() < end:
+                    time.sleep(0.1)
+            uri = "spotify:track:%s?context=%s" % (tid if ask is None else ids[ask], context)
+            self.half = True
+            landed = send(uri, 0.8, False) or send(uri, 2.5)
+            if me != self.request:
+                return False
+            if landed is None:
+                continue
+            self.half = False
             for _ in range(6):  # sometimes another song of the list starts first
-                if current() in right:
-                    return
+                if landed in right:
+                    return True
                 time.sleep(0.1)
-            missed += 1
-            if missed == 2:
-                return  # leave it be
-            before = current()
+                landed = playing_id(props(svc)) or landed
+            at = next((n for n, i in enumerate(can) if landed in self.same(i)), None)
+            if ask is None or at is None:
+                return True  # leave it be: another song of the list
+            ask = max(0, min(len(ids) - 1, ask + want - at))  # as far off as this one was
+        return landed is not None
 
     def hold_shuffle(
         self, svc, me, want

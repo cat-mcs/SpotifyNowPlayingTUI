@@ -44,11 +44,14 @@ CTX = "spotify:playlist:" + tid(99)
 
 
 class FakeSpotify:
-    """Songs 1-9 in a playlist. As the real one: the first OpenUri for a song in a list is ignored, a missing song
-    makes it start the next one, and some songs are reported under the id of another copy."""
+    """Songs 1-9 in a playlist. As the real one, in its own words in Player.open_in_list: of two requests for a song in
+    a list the first fails and unloads the list, unavailable songs are counted and then left out, and with shuffle on
+    the first place means any song. Some songs are reported under the id of another copy. deaf: it only opens whole
+    lists; broken: not even those."""
 
-    def __init__(self, missing=(), copies=None):
-        self.missing, self.copies, self.opened, self.log = set(missing), copies or {}, 0, []
+    def __init__(self, missing=(), copies=None, deaf=False, broken=False):
+        self.missing, self.copies, self.log = set(missing), copies or {}, []
+        self.deaf, self.broken, self.ready, self.list = deaf, broken, False, "another list"
         self.p = {
             "PlaybackStatus": "Playing",
             "Shuffle": False,
@@ -75,15 +78,25 @@ class FakeSpotify:
         if method == "Set":
             self.p[args[1]] = args[2].unpack()
         if method == "OpenUri":
-            self.opened += 1
-            uri = args[0]
-            if "?context=" in uri and self.opened == 1:
-                return ()
-            n = int(uri.split("?")[0][-22:])
-            while tid(n) in self.missing:
-                n += 1
-            self.song = self.copies.get(tid(n), tid(n))
+            self.open(args[0])
         return ()
+
+    def open(self, uri):
+        there = [tid(n) for n in range(1, 10) if tid(n) not in self.missing]
+        if uri == CTX:
+            if self.broken:
+                return
+            song, self.list, self.ready = there[0], CTX, False
+        elif "?context=" in uri:
+            self.ready = not self.ready
+            if self.ready or self.deaf:
+                self.list = None
+                return
+            at = int(uri.split("?")[0][-22:]) - 1
+            song, self.list = there[4 if not at and self.p["Shuffle"] else min(at, len(there) - 1)], CTX
+        else:
+            song, self.list = uri[-22:], None
+        self.song, self.p["Position"] = self.copies.get(song, song), 0
 
     def count(self, method):
         return sum(l[0] == method for l in self.log)
@@ -101,11 +114,13 @@ class Playing(unittest.TestCase):
         player.call = fake.call
         pl = player.Player()
         pl.cur = player.pick()
+        pl.songs = lambda context: [tid(n) for n in range(1, 10)]
+        pl.gone = lambda t: t in fake.missing
         return fake, pl
 
-    def open(self, pl, song, following=False):
+    def open(self, pl, song, following=False, here=True):
         pl.request += 1
-        pl.open(pl.cur[0], pl.request, song, CTX, following)
+        pl.open(pl.cur[0], pl.request, song, CTX, following, here)
 
     def test_song_in_playlist(self):
         fake, pl = self.make()
@@ -122,19 +137,74 @@ class Playing(unittest.TestCase):
         self.open(pl, tid(3))
         self.assertEqual(fake.log[-1], ("SetPosition", "/com/spotify/track/" + tid(33), 0))
 
-    def test_missing_song_is_not_sent_again(self):
+    def test_song_after_unavailable_ones(self):  # Spotify starts a later one if asked for the song itself
+        fake, pl = self.make(missing=[tid(2), tid(4)])
+        for shuffle in (False, True):
+            fake.p["Shuffle"] = shuffle
+            for n in (3, 7, 9, 1):
+                self.open(pl, tid(n))
+                self.assertEqual((fake.song, fake.list, fake.ready), (tid(n), CTX, False), (n, shuffle))
+        self.assertEqual(fake.count("OpenUri"), 16)  # right at the first go
+
+    @unittest.skipIf(common.MAC, "only Spotify on Linux can't start them in their list")
+    def test_liked_song_is_asked_for_alone(self):
+        fake, pl = self.make()
+        pl.request += 1
+        pl.open(pl.cur[0], pl.request, tid(5), "spotify:user:me:collection", True)
+        self.assertEqual(fake.log, [("OpenUri", "spotify:track:" + tid(5))])
+
+    def test_unavailable_song_not_known_about(self):  # it lands elsewhere, and makes up for that
+        fake, pl = self.make(missing=[tid(2)])
+        pl.gone = lambda t: False
+        self.open(pl, tid(5))
+        self.assertEqual((fake.song, fake.list), (tid(5), CTX))
+
+    def test_first_song_with_shuffle_on(self):
+        fake, pl = self.make()
+        fake.p["Shuffle"] = True
+        pl.cur = player.pick()
+        pl.play(tid(1), CTX, False)
+        end = time.monotonic() + 8
+        while not (fake.song == tid(1) and fake.p["Shuffle"]) and time.monotonic() < end:
+            time.sleep(0.05)
+        self.assertEqual((fake.song, fake.list, fake.p["Shuffle"]), (tid(1), CTX, True))
+        pl.request += 1  # stop holding shuffle
+
+    def test_song_keeps_its_playlist(self):  # never the song alone while the list can be opened
+        fake, pl = self.make(deaf=True)
+        self.open(pl, tid(3))
+        self.assertEqual(fake.list, CTX)
+        self.assertNotIn(("OpenUri", "spotify:track:" + tid(3)), fake.log)
+
+    def test_song_alone_is_the_last_resort(self):
+        fake, pl = self.make(deaf=True, broken=True)
+        self.open(pl, tid(3))
+        self.assertEqual((fake.song, fake.list), (tid(3), None))
+
+    def test_song_that_is_on_without_its_list(self):  # seeking to the start would leave nothing after it
+        for how in ("ended", "another list", "half asked for"):
+            fake, pl = self.make()
+            fake.song, fake.list = tid(3), None
+            fake.p["Position"] = 200_000_000 if how == "ended" else 5_000_000
+            pl.half = how == "half asked for"
+            self.open(pl, tid(3), here=how != "another list")
+            self.assertEqual((fake.song, fake.list, fake.count("SetPosition")), (tid(3), CTX, 0), how)
+
+    def test_missing_song_is_refused(self):
         fake, pl = self.make(missing=[tid(3)])
         said = []
+        pl.gone = lambda t: False
         pl.playable = lambda t: t not in fake.missing
         pl.refused = said.append
         self.open(pl, tid(3))
-        self.assertEqual(said, [tid(3)])
-        self.assertEqual(fake.count("OpenUri"), 2)
+        self.assertEqual((said, fake.count("OpenUri"), fake.list), ([tid(3)], 2, CTX))
 
     def test_missing_song_nobody_knows_about(self):
         fake, pl = self.make(missing=[tid(3)])
+        pl.gone = lambda t: False
         self.open(pl, tid(3))
-        self.assertLessEqual(fake.count("OpenUri"), 3)
+        self.assertLessEqual(fake.count("OpenUri"), 6)
+        self.assertEqual((fake.list, fake.ready), (CTX, False))
 
     def test_newer_pick_wins(self):
         fake, pl = self.make()
@@ -253,6 +323,28 @@ class PaneTest(unittest.TestCase):
 
     def tick(self, n, left):
         self.pane.queue.tick(tid(n), left, False, "None", True)
+
+    @unittest.skipIf(common.MAC, "only Spotify on Linux plays them alone")
+    def test_liked_songs_go_on(self):  # Spotify plays nothing after a song picked there: the queue does
+        pane, q = self.pane, self.pane.queue
+        uri = "spotify:user:me:collection"
+        pane.local.lists = {uri: ("Liked Songs", [tid(5), tid(1), tid(6), tid(8)])}
+        pane.play(tid(5), uri, False)
+        self.assertEqual(self.sent.pop()[:2], (tid(5), uri))
+        self.tick(5, 100)
+        self.assertEqual(self.sent, [])
+        self.tick(5, 1)
+        self.assertEqual(self.sent.pop()[:2], (tid(6), uri))  # 1 is missing
+        q.moved -= 9
+        self.tick(6, 100)
+        self.assertTrue(q.skip())  # the next key
+        self.assertEqual(self.sent.pop()[:2], (tid(8), uri))
+        q.moved -= 9
+        self.tick(9, 100)  # something else was picked: leave it alone
+        self.tick(9, 1)
+        self.assertEqual((self.sent, q.skip()), ([], False))
+        pane.play(None, uri, False)
+        self.assertEqual(self.sent.pop()[0], tid(5))  # the whole list, in order
 
     def test_queue(self):
         pane, q = self.pane, self.pane.queue

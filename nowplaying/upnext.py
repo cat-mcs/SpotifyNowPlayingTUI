@@ -8,7 +8,7 @@ import time
 
 
 class UpNext:
-    LEAD = 0.9  # seconds before the end: how long Spotify takes to obey (see Player.open)
+    LEAD = 1.4  # seconds before the end: how long Spotify takes to obey (see Player.open)
 
     def __init__(self, play, lib):
         self.play, self.lib = play, lib  # play(track id, context uri, False)
@@ -87,6 +87,11 @@ class UpNext:
         tid = back and self.after(*back)
         if tid:
             self.play(tid, back[0], False)
+
+    def follow(
+        self, ctx, ids, song
+    ):  # Spotify will play nothing after this song: go on with its list from here
+        self.resume, self.mine = (ctx, ids, song), self.lib.same(song)
 
     def after(self, ctx, ids, song):  # the song to go back to
         ok = lambda i: not self.lib.gone(i)

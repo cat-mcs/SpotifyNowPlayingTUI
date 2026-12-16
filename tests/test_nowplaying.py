@@ -637,6 +637,10 @@ class Parts(unittest.TestCase):
     def test_background(self):  # the window's own background takes the cover's hue, and is given back
         a, found, out = self.tinted("background")
         base = theme.theme.base
+        konsole = unittest.mock.patch.dict(app.os.environ)  # whatever terminal the tests run in
+        konsole.start()
+        self.addCleanup(konsole.stop)
+        app.os.environ.pop("KONSOLE_VERSION", None)
         self.faded(a)
         # the terminal didn't say what its background is: the cover's hue for the text only
         self.assertEqual(
@@ -653,6 +657,18 @@ class Parts(unittest.TestCase):
         self.faded(a)
         self.assertTrue(out.getvalue().endswith(app.RESET_BG))
         self.assertEqual((theme.theme.bg, a.painted), (base["bg"], False))
+
+    def test_background_in_konsole(self):  # which takes #rrggbb only, and has no way to ask for its own back
+        a, found, out = self.tinted("background")
+        base = theme.theme.base
+        theme.theme.from_terminal = True
+        with unittest.mock.patch.dict(app.os.environ, KONSOLE_VERSION="260803"):
+            self.faded(a)
+            want = theme.tint_background(base, found)["bg"]
+            self.assertTrue(out.getvalue().endswith("\x1b]11;#%02x%02x%02x\x1b\\" % want))
+            a.unpaint()
+        self.assertTrue(out.getvalue().endswith("\x1b]11;#%02x%02x%02x\x1b\\" % base["bg"]))
+        self.assertNotIn("rgb:", out.getvalue())
 
     def test_background_colours(
         self,

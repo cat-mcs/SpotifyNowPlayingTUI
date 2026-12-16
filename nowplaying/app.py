@@ -293,6 +293,7 @@ SCREEN_ON = "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h" + PROTOCOL_ON
 SCREEN_OFF = R + PROTOCOL_OFF + "\x1b[?7h\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l"
 # the terminal's own background: set it, and back to the terminal's setting
 SET_BG, RESET_BG = "\x1b]11;rgb:%02x/%02x/%02x\x1b\\", "\x1b]111\x1b\\"
+KONSOLE_BG = "\x1b]11;#%02x%02x%02x\x1b\\"  # Konsole (seen in 26.08) ignores both of those, but takes this
 TINTS = "cover", "background", "off"  # what c goes through: the cover's hue, the background's too, none
 
 
@@ -448,14 +449,15 @@ class App:
             self.pane.cache.clear()
             # the terminal's own background, for the whole window, translucent or not
             if shown["bg"] != theme.base["bg"]:
-                sys.stdout.write(SET_BG % shown["bg"])
+                sys.stdout.write((KONSOLE_BG if os.environ.get("KONSOLE_VERSION") else SET_BG) % shown["bg"])
                 self.painted = True
             elif self.painted:
                 self.unpaint()
 
     def unpaint(self):  # the terminal's background as it was
         if self.painted:
-            sys.stdout.write(RESET_BG)
+            konsole = os.environ.get("KONSOLE_VERSION")
+            sys.stdout.write(KONSOLE_BG % theme.base["bg"] if konsole else RESET_BG)
             self.painted = False
 
     def draw(self):

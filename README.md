@@ -20,6 +20,17 @@ With the Spotify desktop app there is also a library:
 
 It takes its colours from your terminal's theme, light or dark, spectrum included. See [Colours](#colours).
 
+## Screens
+
+| | |
+|---|---|
+| ![A playlist, with the stereo spectrum and two songs queued](docs/playlist.png) **A playlist**, with two songs queued (`2`, `e`) | ![Liked Songs, with the led spectrum](docs/liked.png) **Liked Songs**, with the `led` spectrum (`\`) |
+| ![Synced lyrics above the album](docs/lyrics.png) **Synced lyrics** in place of the spectrum (`y`, and `v` to go back) | ![Search results: artists, albums and songs](docs/search.png) **Search**: artists, albums and songs (`3`), with the `lattice-fill` spectrum |
+| ![An artist's popular songs and albums](docs/artist.png) **An artist**, opened from the search (`l`) | ![The spectrum over the whole window](docs/spectrum.png) **Library hidden**: the spectrum takes the room (`0`) |
+| ![The library over the whole window, without a spectrum](docs/compact.png) **No spectrum**: the library takes the room (macOS, or Linux without cava) | |
+
+The colours are those of each album cover: see below.
+
 ## Requirements
 
 - Python 3.9 or newer
@@ -94,7 +105,15 @@ To pick one yourself, set `NOWPLAYING_THEME` to `mocha`, `macchiato`, `frappe` o
 
 While a song plays, its cover tints the theme: titles, labels, bars and the spectrum take the cover's main colour, at the lightness and saturation of your theme, so the result still looks like your theme. The background stays as it is, and so do the green and yellow of playing and paused. Black-and-white covers leave the theme alone, and the colours fade over half a second when the song changes.
 
-Press `c` once more and the background takes the cover's hue too, as light as your theme's (a translucent window stays translucent). This needs a terminal that tells nowplaying its colours and lets it set its background (kitty, iTerm2, WezTerm, Ghostty, GNOME Terminal and most others); your own background comes back when nowplaying quits or is suspended. A third `c` turns the cover's colours off. nowplaying remembers which you chose.
+Press `c` once more and the background takes the cover's hue too, as light as your theme's (a translucent window stays translucent). This needs a terminal that tells nowplaying its colours and lets it set its background (kitty, Konsole, iTerm2, WezTerm, Ghostty, GNOME Terminal and most others); your own background comes back when nowplaying quits or is suspended. A third `c` turns the cover's colours off. nowplaying remembers which you chose.
+
+![One song three times: the theme's own colours, the cover's colours, and the cover's colours with the background](docs/cover-modes.png)
+
+*The three settings of `c`: off, on, and with the background too.*
+
+![Four albums, each with the window in its cover's colours](docs/covers.png)
+
+*Four covers, with the background too.*
 
 ## How it works
 

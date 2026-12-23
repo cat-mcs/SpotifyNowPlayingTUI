@@ -1,7 +1,8 @@
 """Track-list pane for nowplaying: what Spotify is playing from (playlist / album / artist), pick a song to play.
 No login or API key. Sources:
   - Spotify's own context_player_state_restore file: the context URI and its track ids, in order (undocumented)
-  - the app's local database, through spotify_db.py: your playlists and folders, Liked Songs, titles of known tracks
+  - the app's local database, through spotify_db.py: your playlists and folders, Liked Songs, saved albums, titles of
+    known tracks
   - the public open.spotify.com pages: titles, lengths, the album and artist of a track
 """
 
@@ -14,7 +15,7 @@ import time
 import urllib.parse
 from collections import ChainMap
 
-from .common import cell, clean, debug, fetch, load_text, mmss, save_text, spotify_dirs, width
+from .common import cell, clean, debug, fetch, fit, load_text, mmss, save_text, spotify_dirs, width
 from .online import Web
 from .player import alone
 from .protobuf import fields, sub, track_id
@@ -103,6 +104,7 @@ def entity(kind, id_):
 
 
 PLAYING = {True: "󰐊", False: "󰏤"}  # the icon beside the current song
+TABS = "playlists", "albums"  # of the left column
 
 
 class Library:
@@ -119,6 +121,7 @@ class Library:
         self.since = time.monotonic()  # the last song change
         self.track = None  # id of the current song
         self.want = []  # ids on screen that still need a title
+        self.asked = None  # a saved album on screen whose titles we lack: its page has them all
         self.lists, self.links, self.failed = {}, {}, {}
         self.wake = threading.Event()
         self.blocked = set()  # like local.gone, but learned from the web
@@ -159,9 +162,16 @@ class Library:
             self.failed[key] = time.monotonic()
             return None
 
+    def ask(self, uri):  # look a saved album up on the web, without waiting for it
+        if uri not in self.lists and time.monotonic() - self.failed.get(uri, -1e9) >= 60:
+            self.asked = uri
+            self.wake.set()
+
     def listing(self, uri):  # (name, ids) of an album / playlist / artist
-        if uri in self.local.lists:
-            return self.local.lists[uri]
+        mine = self.local.lists.get(uri)
+        # but a saved album whose titles we lack goes to its page: one look instead of one for each song
+        if mine and (uri not in self.local.saved or all(i in self.names for i in mine[1])):
+            return mine
         hit = self.lists.get(uri)
         if hit and time.monotonic() - hit[0] < 3600:
             return hit[1]
@@ -186,7 +196,7 @@ class Library:
             self.save()
             return self.lists[uri][1]
 
-        return self.attempt(uri, fetch) or (hit[1] if hit else None)
+        return self.attempt(uri, fetch) or (hit[1] if hit else mine)
 
     def links_of(self, tid):  # (album uri, artist uri)
         if tid not in self.links:
@@ -257,6 +267,9 @@ class Library:
             self.wake.clear()
             try:
                 self.local.refresh(60)  # playlists changed in Spotify turn up by themselves
+                uri, self.asked = self.asked, None
+                if uri and self.listing(uri):
+                    self.version += 1
                 stamp, path = state_file()
                 if stamp != seen:
                     seen = stamp
@@ -330,6 +343,8 @@ class Library:
         self.publish(views)
 
     def titles(self):  # private or long playlists: look titles up one by one
+        if not self.local.named:  # the app's database may have them: wait for its saved copy
+            return
         n = 0
         while self.want and n < 40:
             i = next(
@@ -394,6 +409,7 @@ class Pane:
         self.mode = "now"
         self.opened = None  # opened: uri of the playlist in the right column
         self.focus = "main"
+        self.tab = load_text("tab") if load_text("tab") in TABS else TABS[0]
         self.typing = None  # typing: None, 'main' / 'side' (filters) or 'search'
         self.sel = self.top = 0
         self.touched = 0.0
@@ -440,6 +456,13 @@ class Pane:
         if self.mode == "queue":
             return dict(uri=None, kind="playlist", name="queue", ids=[e["tid"] for e in self.queue.items])
         if self.mode == "open":
+            a = self.local.saved.get(self.opened)
+            if a:  # its songs from the app's database, or else from its page
+                hit = self.lib.lists.get(self.opened)
+                ids = a["ids"] or (hit[1][1] if hit else [])
+                if not hit and (not ids or any(i not in self.lib.names for i in ids)):
+                    self.lib.ask(self.opened)
+                return dict(uri=self.opened, kind="album", name=a["name"], ids=ids, label=a["type"])
             name, ids = self.local.lists.get(self.opened, ("", []))
             return dict(uri=self.opened, kind="playlist", name=name, ids=ids)
         vs = self.lib.views
@@ -539,11 +562,14 @@ class Pane:
 
     # ---- left column ----
     def side(self):
-        key = (self.sfilter, self.local.version, len(self.queue.items), len(self.closed))
+        key = (self.sfilter, self.local.version, len(self.queue.items), len(self.closed), self.tab)
         if key != self.smade:
             was = self.sides[self.ssel] if self.smade and self.ssel < len(self.sides) else None
             q = self.sfilter.casefold()
-            if q:
+            albums = list(self.local.saved.values()) if self.tab == "albums" else None
+            if q and albums is not None:
+                self.sides = [a for a in albums if q in (a["name"] + " " + a["artist"]).casefold()]
+            elif q:
                 self.sides = [
                     e for e in self.local.rows if e["kind"] == "playlist" and q in e["name"].casefold()
                 ]
@@ -551,7 +577,7 @@ class Pane:
                 self.sides = [
                     dict(kind="now", name="Playing now"),
                     dict(kind="search", name="Search"),
-                ] + self.tree()
+                ] + (albums if albums is not None else self.tree())
                 if key[2]:
                     self.sides.insert(1, dict(kind="queue", name="Queue  %d" % key[2]))
             self.smade = key
@@ -617,16 +643,31 @@ class Pane:
         if not rows:
             return
         e = rows[self.ssel]
-        if e["kind"] == "playlist":
+        if e["kind"] in ("playlist", "album"):
             self.show("open", e["uri"])
         elif e["kind"] != "folder":
             self.show(e["kind"])
+
+    def in_tab(self, uri):  # is this list in the tab on show
+        return (uri in self.local.saved) == (self.tab == "albums")
+
+    def set_tab(self, tab):
+        if tab == self.tab:
+            return
+        self.tab = tab
+        save_text("tab", tab)
+        self.sfilter = ""
+        rows = self.side()
+        if self.mode == "open" and not self.in_tab(self.opened):  # open the first of this tab instead
+            self.ssel = next((i for i, e in enumerate(rows) if e["kind"] in ("playlist", "album")), self.ssel)
+            self.apply()
 
     def to_side(self):  # from 'Playing now', land on the playlist that's playing
         if (
             self.focus == "main"
             and self.mode == "now"
             and self.lib.ctx in self.local.lists
+            and self.in_tab(self.lib.ctx)
             and self.view()
             and self.view()["uri"] == self.lib.ctx
         ):
@@ -771,8 +812,9 @@ class Pane:
             self.focus = "main"
             self.filter = ""
             self.touched = 0.0
-        elif k == "2":
+        elif k in ("2", "4"):
             self.local.refresh()
+            self.set_tab("playlists" if k == "2" else "albums")
             self.to_side()
         elif k == "3":
             self.local.refresh()
@@ -901,6 +943,9 @@ class Pane:
         if self.typing:
             self.type_key("tab") if self.typing == "side" else setattr(self, "typing", None)
         self.focus = col
+        if col == "side" and line == -2:  # the tabs: 'playlists  albums'
+            self.set_tab(TABS[x > len(TABS[0])])
+            return
         if not 0 <= line < self.h:
             return
         if col == "side":
@@ -958,11 +1003,12 @@ class Pane:
         )
         if self.cache.get("side", (None,))[0] == key:
             return self.cache["side"][1]
-        out = [
-            self.title_line(
-                "side", "/" + self.sfilter + "▏" if self.typing == "side" else "library", "", w, C
-            )
-        ]
+        if self.typing == "side":
+            out = [self.title_line("side", "/" + self.sfilter + "▏", "", w, C)]
+        else:  # the tab on show bright, the other dim
+            on = C["mauve"] + C["B"] if self.focus == "side" else C["text"]
+            tabs = "  ".join((on if t == self.tab else C["dim"]) + t + R for t in TABS)
+            out = [tabs + " " * max(0, w - width("  ".join(TABS)))]
         for j, e in enumerate(rows[self.stop : self.stop + self.h]):
             bg = (C["sel"] if self.focus == "side" else C["sel2"]) if self.stop + j == self.ssel else ""
             kind = e["kind"]
@@ -978,28 +1024,34 @@ class Pane:
                     + cell(pad + e["name"], w - 2 - nw)
                     + (C["dim"] + to(self.x0 + w - nw) + n.rjust(nw) if n else "")
                 )  # green: the playlist that's on is in there
-            elif kind != "playlist":
+            elif kind not in ("playlist", "album"):
                 line = C["lav"] + cell({"now": "♪ ", "search": "/ ", "queue": "+ "}[kind] + e["name"], w)
-            else:
+            else:  # a playlist, or an album with its artist after the name, dim
                 on = e["uri"] == self.lib.ctx
-                n = str(len(e["ids"])) if w >= 24 else ""
+                n = str(len(e["ids"])) if w >= 24 and (e["ids"] or kind == "playlist") else ""
                 nw = 5 if n else 0
+                name = fit(pad + e["name"], w - 2 - nw)
                 line = (
                     (C["green"] + ("󰐊 " if playing else "󰏤 ") if on else "  ")
                     + (C["mauve"] + C["B"] if on else C["text"])
-                    + cell(pad + e["name"], w - 2 - nw)
+                    + name
                     + R
                     + bg
                     + C["dim"]
+                    + cell("  " + e["artist"] if kind == "album" else "", w - 2 - nw - width(name))
                     + to(self.x0 + w - nw)
                     + n.rjust(nw)
                 )
             out.append(bg + line + R)
-        if not self.local.rows or not rows:
+        albums = self.tab == "albums"
+        have = self.local.saved if albums else self.local.rows
+        if not have or not rows:
             note = (
-                "no playlist matches"
-                if self.local.rows
-                else {"reading": "reading library…", "missing": "no library found"}.get(self.local.state, "")
+                "no %s matches" % ("album" if albums else "playlist")
+                if have
+                else {"reading": "reading library…", "missing": "no library found"}.get(
+                    self.local.state, "no saved albums" if albums else ""
+                )
             )
             out.append(C["dim"] + cell("  " + note, w) + R)
         out = (out + [" " * w] * self.h)[: self.h + 1]
@@ -1096,15 +1148,19 @@ class Pane:
             name = "/" + self.filter + ("▏" if self.typing == "main" else "")
             count = "  %d found" % len(self.rows)
         else:
-            name = v["name"] if v["kind"] == "playlist" else v["kind"] + "  " + v["name"]
+            name = v["name"] if v["kind"] == "playlist" else v.get("label", v["kind"]) + "  " + v["name"]
             count = "  top tracks" if v["kind"] == "artist" else "  %d tracks" % len(ids)
         out = [self.title_line("main", name, count, w, C)]
+        if not ids and v["kind"] == "album":
+            note = "couldn't load it from open.spotify.com" if v["uri"] in self.lib.failed else "Loading…"
+            out.append(C["dim"] + cell(note, w) + C["R"])
+        artists = v["kind"] != "album" or v.get("label") == "compilation"
         digits = len(str(len(ids)))
         for row, i in enumerate(shown, self.top):
             on = i == now
             lead = cell(PLAYING[playing], digits) if on else str(i + 1).rjust(digits)
             track = self.lib.names.get(ids[i])
-            out.append(self.song(w, C, lead, track, on, self.selection(C, row), v["kind"] != "album", ids[i]))
+            out.append(self.song(w, C, lead, track, on, self.selection(C, row), artists, ids[i]))
         return out
 
     def draw_search(self, w, C, playing):  # results from the library, or an online page
@@ -1180,7 +1236,8 @@ class Pane:
         if self.focus == "side" and self.side() and self.side()[self.ssel]["kind"] == "folder":
             return "⏎ open or close   h close   / filter   3 search   1 playing now"
         if self.focus == "side":
-            return "l open   o play it   / filter   3 search   1 playing now"
+            other = "4 albums" if self.tab == "playlists" else "2 playlists"
+            return "l open   o play it   / filter   " + other + "   3 search   1 playing now"
         if self.mode == "search" and self.trail:
             return (
                 "h back   l open   ⏎ play   e queue"

@@ -1,6 +1,7 @@
 """Your library and every other song the Spotify app has stored, as saved by spotify_db.py; and the search over it."""
 
 import difflib
+import gc
 import json
 import os
 import subprocess
@@ -19,20 +20,22 @@ class Local:
 
     def __init__(self):
         self.rows = []  # the sidebar: playlists and folders
-        self.lists = {}  # playlist uri -> (name, track ids)
+        self.saved = {}  # the albums tab: uri -> dict(name, artist, type, ids) of the albums you saved, newest first
+        self.lists = {}  # playlist or saved album uri -> (name, track ids)
         self.names = {}  # track id -> [title, artists, ms]
         self.albums = {}  # track id -> album id
         self.isrc = {}  # recording code -> track ids
         self.by_name = {}  # (title, artist) -> track ids
         self.gone = set()  # tracks that can't be played here
         self.copies = {}  # track id -> the copy Spotify plays instead
-        self.mine = set()  # tracks in your playlists
+        self.mine = set()  # tracks in your playlists and saved albums
         self.artists, self.releases, self.index = {}, {}, []  # for the search, see take_tracks()
         self.version = 0
         self.state = "reading"
         self.read = -1e9
         self.busy = False
         self.taken = self.tag = None
+        self.named = False  # the first look at the saved copy is over: its titles are in, if there was one
         self.words = None
         self.refresh()
 
@@ -47,6 +50,7 @@ class Local:
         try:
             if not self.version:
                 self.take()
+            self.named = True
             done = subprocess.run(
                 [sys.executable, "-m", "nowplaying.spotify_db"],
                 cwd=ROOT,
@@ -68,12 +72,28 @@ class Local:
                 self.version += 1
 
     def take(self):  # read in small pieces, so the picture never stutters
+        collecting = gc.isenabled()
+        gc.disable()  # a million new objects and not one cycle among them: no use looking for any
+        try:
+            self.take_now()
+        finally:
+            if collecting:
+                gc.enable()
+
+    def take_now(self):
         try:
             stamp = os.stat(cache_path("library.jsonl")).st_mtime_ns
             if stamp == self.taken:
                 return
             with open(cache_path("library.jsonl")) as f:
                 head = json.loads(f.readline())
+                rows, saved = head["rows"], {a["uri"]: a for a in head.get("albums", ())}
+                mine = {i for row in rows + list(saved.values()) for i in row.get("ids", ())}
+                # the playlists and albums at once, a big library's titles and search a few seconds later
+                self.lists = {r["uri"]: (r["name"], r["ids"]) for r in rows if r["kind"] == "playlist"}
+                self.lists.update((u, (a["name"], a["ids"])) for u, a in saved.items() if a["ids"])
+                self.rows, self.saved, self.mine = rows, saved, mine
+                self.version += 1
                 tracks = {}
                 if head["tag"] != self.tag:
                     for line in f:
@@ -81,18 +101,31 @@ class Local:
                         time.sleep(0.001)
         except (OSError, ValueError, KeyError):
             return
-        rows = head["rows"]
-        mine = {i for row in rows for i in row.get("ids", ())}
         if tracks:
+            self.names.update((i, t[:3]) for i, t in tracks.items())  # the titles, then the search
+            self.version += 1
             self.take_tracks(tracks, mine)
-        self.taken, self.tag, self.mine = stamp, head["tag"], mine
-        self.lists = {row["uri"]: (row["name"], row["ids"]) for row in rows if row["kind"] == "playlist"}
-        self.rows = rows
+        self.taken, self.tag = stamp, head["tag"]
         self.version += 1
 
     def take_tracks(self, tracks, mine):  # t: see spotify_db.track()
         names, albums, isrc, by_name, gone, copies, index = {}, {}, {}, {}, set(), {}, []
         artists, releases, votes = {}, {}, {}
+        folded, normed = {}, {}  # artists come back track after track: each name worked out once
+
+        def folding(name):
+            f = folded.get(name)
+            if f is None:
+                f = folded[name] = fold(name)
+            return f
+
+        def vote(name, id_, n):
+            key = folding(name) or name
+            c = votes.get(key)
+            if c is None:
+                c = votes[key] = Counter()
+            c[id_, name] += n
+
         for n, (i, t) in enumerate(tracks.items()):
             if n % 500 == 0:
                 time.sleep(0.001)
@@ -107,12 +140,15 @@ class Local:
                 copies[i] = copy
             if code:
                 isrc.setdefault(code, []).append(i)
-            by_name.setdefault((norm(title), norm(first)), []).append(i)
+            nf = normed.get(first)
+            if nf is None:
+                nf = normed[first] = norm(first)
+            by_name.setdefault((norm(title), nf), []).append(i)
             index.append((text, heat, i))
             if first_id:
-                votes.setdefault(fold(first) or first, Counter())[first_id, first] += 1 + 5 * (i in mine)
+                vote(first, first_id, 1 + 5 * (i in mine))
             for name, id_ in others.items():
-                votes.setdefault(fold(name) or name, Counter())[id_, name] += 0.1
+                vote(name, id_, 0.1)
             if album:
                 r = releases.get(album)
                 if not r:
@@ -124,7 +160,7 @@ class Local:
                         n=0,
                         mine=0,
                         heat=0,
-                        text=" %s | %s " % (text.split("|")[2].strip(), fold(first)),
+                        text=" %s | %s " % (text.split("|")[2].strip(), folding(first)),
                     )
                 r["n"] += 1
                 r["mine"] += i in mine

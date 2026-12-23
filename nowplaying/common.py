@@ -83,6 +83,9 @@ MARKS = re.compile("[̀-ͯ⃐-⃿​-‏︀-️]")  # stacked accents and joiner
 
 
 def clean(s):  # also drops escape codes hidden in a title
+    s = str(s or "")
+    if s.isascii() and s.isprintable():  # most titles: nothing to do
+        return s
     return MARKS.sub(
         "",
         unicodedata.normalize("NFC", "".join(c if c.isprintable() or c == "‍" else " " for c in str(s or ""))),
@@ -157,8 +160,12 @@ def mmss(secs):
 
 
 # ---- comparing names ----
+OTHER = re.compile(r"[\W_]+")  # all but letters and digits, the same ones str.isalnum() takes
+INITIALS = re.compile(r"(?<=\b\w)\.(?=\w\b)")
+
+
 def norm(s):
-    return "".join(c for c in str(s).casefold() if c.isalnum())
+    return OTHER.sub("", str(s).casefold())
 
 
 def bare(s):
@@ -190,5 +197,5 @@ def fold(s):  # as typed on a plain keyboard: 'Sigur Rós' -> 'sigur ros', 'JAŸ
     s = str(s).casefold().translate(PLAIN)
     if not s.isascii():
         s = "".join(c for c in unicodedata.normalize("NFKD", s) if not unicodedata.combining(c))
-    s = re.sub(r"(?<=\b\w)\.(?=\w\b)", "", s)  # R.E.M. -> rem
-    return " ".join(re.sub(r"[\W_]+", " ", s).split())
+    s = INITIALS.sub("", s)  # R.E.M. -> rem
+    return " ".join(OTHER.sub(" ", s).split())

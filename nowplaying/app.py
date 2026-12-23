@@ -386,7 +386,7 @@ class App:
         if k == "suspend":  # ctrl+z, from a terminal with the keyboard protocol
             os.kill(os.getpid(), signal.SIGTSTP)  # to suspend(), as from any other terminal
             return
-        if not (boxed and pane.typing) and (k == "0" or (k in ("1", "2", "3") and not self.show)):
+        if not (boxed and pane.typing) and (k == "0" or (k in ("1", "2", "3", "4") and not self.show)):
             self.show = k != "0" or not self.show
             self.dirty = True
             if k != "0":

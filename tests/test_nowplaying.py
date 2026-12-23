@@ -1,7 +1,9 @@
 # Tests for nowplaying: python3 -m unittest
 # A fake player stands in for Spotify, so running them never touches the music; nothing is fetched from the web.
+import concurrent.futures
 import io
 import json
+import multiprocessing
 import os
 import re
 import signal
@@ -41,6 +43,7 @@ def tid(n):
 
 
 CTX = "spotify:playlist:" + tid(99)
+ALBUM = "spotify:album:" + tid(77)
 
 
 class FakeSpotify:
@@ -246,6 +249,7 @@ class PaneTest(unittest.TestCase):
         run, library.Library.run = library.Library.run, lambda self: None
         refresh, search.Local.refresh = search.Local.refresh, lambda self, every=0: None
         self.addCleanup(common.save_text, "closed.json", "[]")
+        self.addCleanup(common.save_text, "tab", "playlists")
         self.addCleanup(setattr, library.Library, "run", run)
         self.addCleanup(setattr, search.Local, "refresh", refresh)
         ids = [tid(n) for n in range(1, 10)]
@@ -256,6 +260,12 @@ class PaneTest(unittest.TestCase):
             dict(kind="folder", name="old", depth=1),
             dict(kind="playlist", name="1999", depth=2, uri="y99", ids=ids[:1]),
             dict(kind="playlist", name="Last", depth=0, uri="last", ids=[]),
+        ]
+        albums = [
+            dict(kind="album", name="Quiet", artist="Band", uri=ALBUM, ids=ids[4:7], type="EP"),
+            dict(
+                kind="album", name="Far", artist="Other", uri="spotify:album:" + tid(78), ids=[], type="album"
+            ),
         ]
 
         def track(title, who, album="LP", copy="", heat=0, first=None):
@@ -294,7 +304,10 @@ class PaneTest(unittest.TestCase):
             tracks[tid(n)] = t
         common.save_text(
             "library.jsonl",
-            spotify_db.json.dumps(dict(tag="x", rows=rows)) + "\n" + spotify_db.json.dumps(tracks) + "\n",
+            spotify_db.json.dumps(dict(tag="x", rows=rows, albums=albums))
+            + "\n"
+            + spotify_db.json.dumps(tracks)
+            + "\n",
         )
         self.sent = []
         self.pane = library.Pane(lambda *a: self.sent.append(a))
@@ -454,6 +467,40 @@ class PaneTest(unittest.TestCase):
         pane.ssel += 2
         pane.key("l")
         self.assertIn("1999", self.names())
+
+    def test_albums_tab(self):
+        pane = self.pane
+
+        def shown():
+            return app.ANSI.sub("", "".join(self.draw()))
+
+        pane.key("4")
+        self.assertEqual((pane.tab, pane.focus), ("albums", "side"))
+        self.assertEqual(self.names()[2:], ["Quiet", "Far"])
+        self.assertEqual(pane.opened, ALBUM)  # the playlist that was open gives way to the first album
+        self.assertIn("Quiet  Band", shown())  # the artist after the name
+        self.assertIn("EP  Quiet", shown())
+        self.assertIn("Song 5", shown())
+        pane.key("o")
+        self.assertEqual(self.sent.pop()[1:4], (ALBUM, False, tid(5)))
+        pane.key("j")  # not in the app's database: its page is asked for
+        self.assertIn("Loading…", shown())
+        far = "spotify:album:" + tid(78)
+        self.assertEqual(pane.lib.asked, far)
+        pane.lib.lists[far] = (time.monotonic(), ("Far", [tid(201)]))
+        pane.lib.version += 1
+        self.assertIn("Hoppípolla", shown())
+        pane.key("/")
+        for c in "oth":  # by artist too
+            pane.key(c)
+        self.assertEqual(self.names(), ["Far"])
+        pane.key("esc")
+        pane.key("2")
+        self.assertEqual((pane.tab, self.names()[2], pane.opened), ("playlists", "Mix", CTX))
+        pane.click(12, 0)  # the tabs, at the top of the left column
+        self.assertEqual(pane.tab, "albums")
+        pane.click(3, 0)
+        self.assertEqual((pane.tab, common.load_text("tab")), ("playlists", "playlists"))
 
     def test_copy_is_found_in_the_list(self):
         self.pane.lib.ctx = CTX
@@ -801,6 +848,58 @@ class Parts(unittest.TestCase):
         with unittest.mock.patch.dict(os.environ, XDG_DATA_HOME=home, XDG_DATA_DIRS="/nowhere"):
             self.assertEqual(theme.konsole_scheme((1, 2, 3), (200, 200, 200)), {5: (9, 8, 7), 13: (6, 6, 6)})
             self.assertEqual(theme.konsole_scheme((1, 2, 4), (200, 200, 200)), {})
+
+    def test_saved_albums(self):  # in the app's database: newest first, with their songs where it has them
+        def num(n):
+            out = b""
+            while n > 127:
+                out, n = out + bytes([n & 127 | 128]), n >> 7
+            return out + bytes([n])
+
+        def pb(*fs):  # (number, int or bytes), as protobuf
+            return b"".join(
+                num(n << 3) + num(v) if isinstance(v, int) else num(n << 3 | 2) + num(len(v)) + v
+                for n, v in fs
+            )
+
+        def key(prefix, n):
+            return prefix + b"$spotify:album:" + tid(n).encode() + b"#"
+
+        def saved(n, name, when):
+            return pb((1, b"spotify:album:" + tid(n).encode()), (2, name), (5, b"Band"), (6, when))
+
+        songs = [n.to_bytes(16, "big") for n in (5, 6)]
+        record = pb((2, b"Quiet"), (4, 4), (11, pb((1, 1), *((3, pb((1, g))) for g in songs))))
+        db = {
+            key(spotify_db.SAVED, 1): saved(1, b"Old", 100),
+            key(spotify_db.SAVED, 2): saved(2, b"Quiet", 200),
+            key(spotify_db.ALBUM, 2): pb((1, b"x"), (2, pb((2, record)))),
+        }
+        _, albums, _ = spotify_db.build(db)
+        self.assertEqual(
+            [(a["name"], a["artist"], a["type"], a["ids"]) for a in albums],
+            [("Quiet", "Band", "EP", [spotify_db.track_id(g) for g in songs]), ("Old", "Band", "album", [])],
+        )
+
+    def test_newest_of_each_key(self):  # over several files, read here or by other processes
+        d = tempfile.mkdtemp()
+
+        def log(name, seq, puts):  # one write batch, as LevelDB logs it; None deletes
+            body = struct.pack("<QI", seq, len(puts))
+            for k, v in puts:
+                body += bytes([v is not None, len(k)]) + k + (bytes([len(v)]) + v if v is not None else b"")
+            with open(os.path.join(d, name), "wb") as f:
+                f.write(struct.pack("<IHB", 0, len(body), 1) + body)
+
+        a, b, c = b"!pl#slc#a", b"!pl#slc#b", b"!pl#slc#c"
+        log("000001.log", 10, [(a, b"old"), (b, b"kept"), (c, b"gone"), (b"!other", b"x")])
+        log("000002.log", 20, [(a, b"new")])
+        log("000003.log", 30, [(c, None)])
+        want = {a: b"new", b: b"kept"}
+        self.assertEqual(spotify_db.load(d, spotify_db.LISTS), want)
+        spawn = multiprocessing.get_context("spawn")
+        with concurrent.futures.ProcessPoolExecutor(2, spawn) as pool:
+            self.assertEqual(spotify_db.load(d, spotify_db.LISTS, pool), want)
 
     def test_snappy(self):
         self.assertEqual(spotify_db.unsnappy(b"\x0a" + b"\x04ab" + bytes([2 | 7 << 2, 2, 0])), b"ab" * 5)

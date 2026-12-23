@@ -11,7 +11,7 @@ Now-playing terminal UI for Linux and macOS: synced lyrics, cover art, Spotify l
 
 With the Spotify desktop app there is also a library:
 
-- Your playlists, folders and Liked Songs
+- Your playlists, folders and Liked Songs, and in a second tab the albums, EPs and singles you saved
 - Search that copes with accents, punctuation and typos, over every song the app has stored
 - Online search, artists and albums, showing only what can be played in your country
 - A queue, and songs that are not available are marked instead of skipped over
@@ -83,7 +83,7 @@ The command is `nowplaying`. If something is missing, `nowplaying --check` shows
 | `enter` | play the song, open the artist or album |
 | `e`, `shift+enter` | queue the song, again to take it out |
 | `o` | play the whole list |
-| `1` `2` `3` | playing now / playlists / search |
+| `1` `2` `3` `4` | playing now / playlists / search / albums |
 | `/` | find in this list |
 | `a` | playlist, album, artist of the current song |
 | `0` | hide or show the library |

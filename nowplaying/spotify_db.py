@@ -1,12 +1,18 @@
 """Reads the Spotify app's own local database (never writes to it) and saves what nowplaying's library needs:
-playlists in sidebar order with folders, Liked Songs, and title / artist / length / album of every track it knows.
+playlists in sidebar order with folders, Liked Songs, the albums you saved, and title / artist / length / album of every
+track it knows.
 Only library records are read: no login or token.
 It runs as a separate process (python -m nowplaying.spotify_db), so the pane never stalls.
 """
 
+import bisect
+import concurrent.futures
+import functools
+import gc
 import glob
 import hashlib
 import json
+import multiprocessing
 import os
 import re
 import struct
@@ -25,31 +31,36 @@ def database():
 
 
 # ---- LevelDB, read-only ----
-def unsnappy(b):
+def unsnappy(b):  # the hot loop of a full read: kept to plain indexing
     _, i = varint(b, 0)
     o = bytearray()
-    while i < len(b):
+    end = len(b)
+    while i < end:
         t = b[i]
-        i += 1
         k = t & 3
         if k == 0:
             n = t >> 2
-            if n >= 60:
+            if n < 60:
+                i += 1
+            else:
                 x = n - 59
-                n = int.from_bytes(b[i : i + x], "little")
-                i += x
+                n = int.from_bytes(b[i + 1 : i + 1 + x], "little")
+                i += 1 + x
             o += b[i : i + n + 1]
             i += n + 1
             continue
         if k == 1:
             n = ((t >> 2) & 7) + 4
-            off = ((t >> 5) << 8) | b[i]
-            i += 1
-        else:
-            x = 2 if k == 2 else 4
+            off = ((t >> 5) << 8) | b[i + 1]
+            i += 2
+        elif k == 2:
             n = (t >> 2) + 1
-            off = int.from_bytes(b[i : i + x], "little")
-            i += x
+            off = b[i + 1] | b[i + 2] << 8
+            i += 3
+        else:
+            n = (t >> 2) + 1
+            off = int.from_bytes(b[i + 1 : i + 5], "little")
+            i += 5
         p = len(o) - off
         if off <= 0 or p < 0:
             raise ValueError("bad copy")
@@ -81,7 +92,8 @@ def entries(d):
         i += v
 
 
-def table(f, prefixes=(b"",)):
+def table(f, prefixes=(b"",)):  # no prefix may start another one
+    prefixes = sorted(prefixes)
     ft = f[-48:]
     _, i = varint(ft, 0)
     _, i = varint(ft, i)
@@ -93,7 +105,8 @@ def table(f, prefixes=(b"",)):
     ):  # the index: the last key of each block. Most blocks hold nothing we need
         low, high = prev, last[:-8]
         prev = high
-        if not any(low[: len(p)] <= p <= high or high.startswith(p) for p in prefixes):
+        n = bisect.bisect_right(prefixes, high)  # the nearest prefix at or below the block's last key decides
+        if not n or low[: len(prefixes[n - 1])] > prefixes[n - 1]:
             continue
         o, i = varint(h, 0)
         s, i = varint(h, i)
@@ -132,28 +145,72 @@ def log(f):
             yield k, seq + x, kind, v
 
 
-LISTS = b"!pl#slc#", b"!pl#attr#", b"!col#col.trk#"
-PREFIXES = *LISTS, b"!xmeta#cache#\x01\x2a#"
+SAVED = b"!col#col.alb#"  # the albums you saved, EPs and singles too: then '$spotify:album:…#'
+LISTS = b"!pl#slc#", b"!pl#attr#", b"!col#col.trk#", SAVED
+TRACKS = b"!xmeta#cache#\x01\x2a#"
+PREFIXES = *LISTS, TRACKS
 TRACK = re.compile(rb"!xmeta#cache#\x01\x2a#.spotify:track:([0-9A-Za-z]{22})", re.S)
+ALBUM = b"!xmeta#cache#\x01\x29#"  # then '$spotify:album:…#': the album's own record, with its songs
 
 
-def load(d, lists_only=False):
+def scan(job):  # some of the files -> {key: (seq, kind, value)}, the newest of each; track records decoded
+    gc.disable()  # hundreds of thousands of records, no cycles: a short-lived process needs no collector
+    paths, prefixes = job
     best = {}
-    prefixes = LISTS if lists_only else PREFIXES
-
-    def wanted(k):
-        return k.startswith(LISTS) or (not lists_only and TRACK.match(k))
-
-    for path in glob.glob(d + "/*.ldb") + glob.glob(d + "/*.log"):
+    for path in paths:
         try:
             with open(path, "rb") as f:
                 raw = f.read()
             for k, seq, kind, v in table(raw, prefixes) if path.endswith(".ldb") else log(raw):
-                if wanted(k) and (k not in best or best[k][0] < seq):
+                if (
+                    k.startswith(prefixes)
+                    and (not k.startswith(TRACKS) or TRACK.match(k))
+                    and (k not in best or best[k][0] < seq)
+                ):
                     best[k] = (seq, kind, v)
         except (OSError, ValueError, IndexError, struct.error, zlib.error):
             pass  # compacted away, or half written
+    for k, (seq, kind, v) in best.items():
+        if kind and k.startswith(TRACKS):
+            try:
+                best[k] = seq, kind, track(v)
+            except (ValueError, IndexError, TypeError, AttributeError):
+                best[k] = seq, 0, None  # unreadable: as good as gone
+    return best
+
+
+def workers():  # half the processor threads: about one a core, and room left for the music and the pane
+    return max(1, min(8, (os.cpu_count() or 2) // 2))
+
+
+def load(d, prefixes, pool=None):  # the newest live value of each key that starts with one of these
+    files = []
+    for path in glob.glob(d + "/*.ldb") + glob.glob(d + "/*.log"):
+        try:
+            files.append((os.path.getsize(path), path))
+        except OSError:
+            pass
+    shares = [[] for _ in range(3 * workers() if pool else 1)]  # a few each, so none waits on a slow one
+    sizes = [0] * len(shares)
+    for size, path in sorted(files, reverse=True):  # the biggest first, each to the lightest share
+        n = sizes.index(min(sizes))
+        shares[n].append(path)
+        sizes[n] += size
+    jobs = [(paths, prefixes) for paths in shares if paths]
+    best = {}
+    for part in pool.map(scan, jobs) if pool else map(scan, jobs):
+        for k, e in part.items():
+            if k not in best or best[k][0] < e[0]:
+                best[k] = e
     return {k: v for k, (_, kind, v) in best.items() if kind}
+
+
+def read(
+    d, prefixes=PREFIXES, pool=None
+):  # load(), then a second look for the records of the albums you saved
+    db = load(d, prefixes, pool)
+    keys = tuple(ALBUM + k[len(SAVED) :] for k in db if k.startswith(SAVED))
+    return {**db, **load(d, keys, pool)} if keys else db
 
 
 # ---- records ----
@@ -169,57 +226,80 @@ def words(*parts):
     return "|".join(" %s " % fold(p) for p in parts)  # ' title | artists | album '
 
 
+# artists and albums come back on track after track: work each out once
+named, ident, folded = (functools.lru_cache(maxsize=1 << 16)(f) for f in (text, track_id, fold))
+
+
 def track(v):
     """A spotify.metadata.Track record as [title, artists, ms, album id, album, isrc, first artist, its id, copy,
     popularity, search text, {other artist: id}].
 
     copy: "" = plays as it is, an id = Spotify plays that copy of the song instead, "none" = not available here."""
     f = fields(get(fields(get(fields(v), 2)), 2))
-    al = fields(get(f, 3))
+    first, artists, ids, audio, barred = {}, [], [], False, False
+    for n, x in f:  # one look at each field
+        if n not in first:
+            first[n] = x
+        if n == 4:
+            artists.append(fields(x))
+        elif n == 10:
+            ids.append(x)
+        elif n == 12:
+            audio = True
+        elif n == 11:
+            barred = True
+    al = fields(first.get(3, b""))
     gid = get(al, 1)
-    ms = get(f, 7, 0)
+    ms = first.get(7, 0)
     ms = (ms >> 1) ^ -(ms & 1) if isinstance(ms, int) else 0  # zigzag
-    isrc = next(
-        (get(e, 2).decode() for e in (fields(x) for n, x in f if n == 10) if get(e, 1) == b"isrc"), ""
-    )
-    who = fields(get(f, 4))
+    isrc = next((get(e, 2).decode() for e in map(fields, ids) if get(e, 1) == b"isrc"), "")
+    who = artists[0] if artists else []
     copy = ""
-    if not any(n == 12 for n, _ in f) and any(n == 11 for n, _ in f):  # no audio files, and a restriction
-        other = get(fields(get(f, 13)), 1)
+    if not audio and barred:  # no audio files, and a restriction
+        other = get(fields(first.get(13, b"")), 1)
         copy = track_id(other) if len(other) == 16 else "none"
-    title, names, album, heat = (
-        text(get(f, 2)),
-        ", ".join(text(get(fields(a), 2)) for n, a in f if n == 4),
-        text(get(al, 2)),
-        get(f, 8, 0),
+    heat = first.get(8, 0)
+    title, names, album = (
+        text(first.get(2, b"")),
+        ", ".join(named(get(a, 2)) for a in artists),
+        named(get(al, 2)),
     )
     return [
         title,
         names,
         ms,
-        track_id(gid) if len(gid) == 16 else "",
+        ident(gid) if len(gid) == 16 else "",
         album,
         isrc,
-        text(get(who, 2)),
-        track_id(get(who, 1)) if who else "",
+        named(get(who, 2)),
+        ident(get(who, 1)) if who else "",
         copy,
         heat >> 1 if isinstance(heat, int) else 0,
-        words(title, names, album),
-        {text(get(a, 2)): track_id(get(a, 1)) for a in [fields(a) for n, a in f if n == 4][1:]},
+        "|".join((" %s " % fold(title), " %s " % folded(names), " %s " % folded(album))),
+        {named(get(a, 2)): ident(get(a, 1)) for a in artists[1:]},
     ]
+
+
+KINDS = {2: "single", 3: "compilation", 4: "EP"}  # spotify.metadata.Album.Type; 1 is an album
+
+
+def album(v):  # a spotify.metadata.Album record -> (kind, its track ids in order)
+    f = fields(get(fields(get(fields(v), 2)), 2))
+    ids = [track_id(get(fields(t), 1)) for n, disc in f if n == 11 for m, t in fields(disc) if m == 3]
+    return KINDS.get(get(f, 4, 1), "album"), ids
 
 
 def items(v):
     return [get(fields(i), 1).decode() for n, i in fields(get(fields(v), 5)) if n == 3]
 
 
-def build(db):  # -> sidebar rows, tracks
-    tracks, lists, liked, root, user = {}, {}, [], [], None
+def build(db):  # -> sidebar rows, saved albums, tracks
+    tracks, lists, liked, root, user, saved = {}, {}, [], [], None, []
     for k, v in db.items():
         try:
             m = TRACK.match(k)
             if m:
-                t = track(v)
+                t = v  # decoded by scan()
                 if t[0]:
                     tracks[m[1].decode()] = t
             elif k.startswith(b"!col#col.trk#"):
@@ -242,6 +322,23 @@ def build(db):  # -> sidebar rows, tracks
                         words(text(get(f, 2)), text(get(f, 8)), text(get(f, 4))),
                         {},
                     ],
+                )
+            elif k.startswith(SAVED):
+                f = fields(v)
+                rec = db.get(ALBUM + k[len(SAVED) :])
+                kind, ids = album(rec) if rec else ("album", [])  # no record: the pane asks the web
+                saved.append(
+                    (
+                        get(f, 6, 0),  # when you saved it
+                        dict(
+                            kind="album",
+                            name=text(get(f, 2)) or "Untitled",
+                            artist=text(get(f, 5)),
+                            uri=get(f, 1).decode(),
+                            ids=ids,
+                            type=kind,
+                        ),
+                    )
                 )
             elif k.startswith(b"!pl#slc#") and b":rootlist" in k:
                 user = re.search(rb"spotify:user:(.+?):rootlist", k)[1].decode()
@@ -285,12 +382,13 @@ def build(db):  # -> sidebar rows, tracks
                 uri=f"spotify:user:{user}:collection" if user else "spotify:collection",
             ),
         )
-    return rows, tracks
+    albums = [a for _, a in sorted(saved, key=lambda s: -s[0])]  # the newest first
+    return rows, albums, tracks
 
 
-# The result, library.jsonl: a line with the playlists, then the tracks, 500 to a line.
+# The result, library.jsonl: a line with the playlists and saved albums, then the tracks, 500 to a line.
 # library.stamp says what it was made from.
-FORMAT = 4  # raise when the saved records change
+FORMAT = 5  # raise when the saved records change
 FULL = 15 * 60  # seconds; in between, new songs in playlists are enough reason to read it all
 
 
@@ -322,6 +420,7 @@ def ids_in(rows):
 
 def main():
     os.nice(10)
+    gc.disable()  # see scan()
     d = database()
     if not d:
         sys.exit("Spotify database not found")
@@ -336,25 +435,38 @@ def main():
         and os.path.exists(cache_path("library.jsonl"))
     ):
         return
+    pool = None
+    try:
+        if workers() > 1:  # fresh processes everywhere, as macOS has them: none inherits a thread
+            pool = concurrent.futures.ProcessPoolExecutor(workers(), multiprocessing.get_context("spawn"))
+        update(d, mark, pool)
+    except (OSError, concurrent.futures.BrokenExecutor):  # no other processes to be had here: one will do
+        update(d, mark, None)
+    finally:
+        if pool:
+            pool.shutdown()
+
+
+def update(d, mark, pool):
     stamp, head, rest = saved()
     full = time.time()
-    if stamp and 0 <= time.time() - stamp["full"] < FULL:  # the quick way: only the playlists
-        rows, _ = build(load(d, True))
-        if rows and not ids_in(rows) - ids_in(head["rows"]):
+    if stamp and 0 <= time.time() - stamp["full"] < FULL:  # the quick way: only the playlists and albums
+        rows, albums, _ = build(read(d, LISTS, pool))
+        if (rows or albums) and not ids_in(rows + albums) - ids_in(head["rows"] + head["albums"]):
             full = stamp["full"]
         else:
             rest = ""
     else:
         rest = ""
     if not rest:
-        rows, tracks = build(load(d))
-        if not rows and not tracks:
+        rows, albums, tracks = build(read(d, pool=pool))
+        if not rows and not albums and not tracks:
             sys.exit("nothing readable in the Spotify database")
         order = sorted(tracks)
         rest = "\n".join(
             json.dumps({i: tracks[i] for i in order[n : n + 500]}) for n in range(0, len(order), 500)
         )
-    new = dict(tag=hashlib.sha1(rest.encode()).hexdigest(), rows=rows)
+    new = dict(tag=hashlib.sha1(rest.encode()).hexdigest(), rows=rows, albums=albums)
     if new != head and not save_text("library.jsonl", json.dumps(new) + "\n" + rest + "\n"):
         sys.exit("could not save the library")
     save_text("library.stamp", json.dumps(dict(format=FORMAT, mark=mark, full=full)))

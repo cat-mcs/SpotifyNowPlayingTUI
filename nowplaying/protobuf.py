@@ -14,25 +14,38 @@ def varint(b, i):
             return r, i
 
 
-def fields(b):
-    i, out = 0, []
-    while i < len(b):
-        k, i = varint(b, i)
+def fields(b):  # the library reads millions of these: one-byte numbers, by far the most, skip varint()
+    i, end, out = 0, len(b), []
+    add = out.append
+    while i < end:
+        k = b[i]
+        if k < 128:
+            i += 1
+        else:
+            k, i = varint(b, i)
         wire = k & 7
         if wire == 0:
-            v, i = varint(b, i)
-        else:
-            if wire == 2:
-                n, i = varint(b, i)
-            elif wire in (1, 5):
-                n = 8 if wire == 1 else 4
+            v = b[i]
+            if v < 128:
+                i += 1
             else:
-                raise ValueError("wire type")
-            if i + n > len(b):
-                raise ValueError("truncated")
-            v = b[i : i + n]
-            i += n
-        out.append((k >> 3, v))
+                v, i = varint(b, i)
+            add((k >> 3, v))
+            continue
+        if wire == 2:
+            n = b[i]
+            if n < 128:
+                i += 1
+            else:
+                n, i = varint(b, i)
+        elif wire == 1 or wire == 5:
+            n = 8 if wire == 1 else 4
+        else:
+            raise ValueError("wire type")
+        if i + n > end:
+            raise ValueError("truncated")
+        add((k >> 3, b[i : i + n]))
+        i += n
     return out
 
 

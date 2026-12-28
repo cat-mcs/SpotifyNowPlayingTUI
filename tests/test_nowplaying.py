@@ -502,6 +502,33 @@ class PaneTest(unittest.TestCase):
         pane.click(3, 0)
         self.assertEqual((pane.tab, common.load_text("tab")), ("playlists", "playlists"))
 
+    def test_tabs_of_different_lengths(self):  # the row selected in one may be past the end of the other
+        pane = self.pane
+        pane.show("now")
+        pane.focus = "side"
+        pane.ssel = 5  # the folder 'old'
+        pane.key("4")
+        self.assertEqual(pane.side()[pane.ssel]["name"], "Playing now")
+        self.draw()
+        pane.key("2")
+        pane.show("open", "last")
+        pane.point()
+        pane.local.saved = {}
+        pane.key("4")
+        self.assertEqual(self.names(), ["Playing now", "Search"])
+        self.draw()
+
+    def test_open_list_disappears(self):
+        pane = self.pane
+        pane.focus = "side"
+        pane.show("open", "last")
+        pane.point()
+        pane.local.rows = pane.local.rows[:1]
+        pane.local.version += 1
+        self.draw()
+        pane.key("k")
+        self.draw()
+
     def test_copy_is_found_in_the_list(self):
         self.pane.lib.ctx = CTX
         self.pane.cur = tid(44)

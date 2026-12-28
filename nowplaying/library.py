@@ -587,6 +587,7 @@ class Pane:
                 self.select(was["path"])  # stay put while the library refreshes
             else:
                 self.point()
+            self.ssel = max(0, min(self.ssel, len(self.sides) - 1))
         return self.sides
 
     def tree(self):  # the rows of your library, without what's in closed folders
@@ -658,8 +659,9 @@ class Pane:
         save_text("tab", tab)
         self.sfilter = ""
         rows = self.side()
+        self.point()
         if self.mode == "open" and not self.in_tab(self.opened):  # open the first of this tab instead
-            self.ssel = next((i for i, e in enumerate(rows) if e["kind"] in ("playlist", "album")), self.ssel)
+            self.ssel = next((i for i, e in enumerate(rows) if e["kind"] in ("playlist", "album")), 0)
             self.apply()
 
     def to_side(self):  # from 'Playing now', land on the playlist that's playing

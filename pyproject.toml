@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "nowplaying"
 description = "Now-playing pane for the terminal on Linux and macOS: synced lyrics, cover art, your Spotify library and (on Linux) a spectrum, without a login"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.8"
 license = { text = "MIT" }
 authors = [{ name = "cat-mcs" }]
 keywords = ["mpris", "spotify", "terminal", "tui", "macos", "cava", "lyrics", "visualizer"]
@@ -38,7 +38,6 @@ version = { attr = "nowplaying.__version__" }
 
 [tool.ruff]
 line-length = 110
-target-version = "py39"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I"]

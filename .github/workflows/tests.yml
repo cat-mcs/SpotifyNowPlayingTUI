@@ -16,7 +16,7 @@ jobs:
   linux:
     strategy:
       matrix:
-        os: [ubuntu-22.04, ubuntu-24.04]
+        os: [ubuntu-22.04, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -24,18 +24,18 @@ jobs:
       - run: /usr/bin/python3 -m unittest -v
       - run: ./install.sh
   # No macOS job: its runner sat in GitHub's queue for minutes on end. The Mac side is tried by hand.
-  # every Python from the oldest supported to the newest, without PyGObject
+  # the oldest Python supported and the newest there is, without PyGObject
   versions:
     strategy:
       matrix:
-        python: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
-    # not ubuntu-latest: 26.04 has no Python 3.9 to set up, and 3.9 is Apple's (Command Line Tools)
-    runs-on: ubuntu-24.04
+        python: ["3.8", "3.x"]
+    runs-on: ubuntu-24.04 # newer ones have no Python 3.8 to set up
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
+          check-latest: true
       - run: python -m pip install Pillow
       - run: python -W error::DeprecationWarning -m unittest -v
   lint:

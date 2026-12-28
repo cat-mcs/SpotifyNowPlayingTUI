@@ -16,7 +16,7 @@ if [ "${1:-}" = --remove ]; then
     exit 0
 fi
 
-new_enough() { "$1" -c 'import sys; sys.exit(sys.version_info < (3, 9))' >/dev/null 2>&1; }
+new_enough() { "$1" -c 'import sys; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1; }
 has_gi() { "$1" -c 'import gi.repository.Gio' >/dev/null 2>&1; }
 
 # Which Python. Linux: one that has PyGObject, which is usually the system's own. macOS: nothing beyond the
@@ -26,8 +26,7 @@ path_python=$(command -v python3 2>/dev/null || true)
 if [ "$os" = Darwin ]; then
     candidates="/opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3 $path_python"
 else
-    candidates="/usr/bin/python3 $path_python /usr/bin/python3.14 /usr/bin/python3.13 /usr/bin/python3.12 \
-/usr/bin/python3.11 /usr/bin/python3.10 /usr/bin/python3.9 /usr/local/bin/python3"
+    candidates="/usr/bin/python3 $path_python /usr/bin/python3.?? /usr/bin/python3.? /usr/local/bin/python3"
 fi
 python='' spare=''
 for p in $candidates; do
@@ -44,12 +43,12 @@ for p in $candidates; do
 done
 if [ -z "$python" ] && [ -n "$spare" ]; then
     python=$spare
-    echo "note: no Python 3.9+ with PyGObject found; using $python, which can't talk to the player yet." >&2
+    echo "note: no Python 3.8+ with PyGObject found; using $python, which can't talk to the player yet." >&2
     echo "      Fedora: sudo dnf install python3-gobject   Debian, Ubuntu: sudo apt install python3-gi" >&2
     echo "      Arch: sudo pacman -S python-gobject        openSUSE: sudo zypper install python3-gobject" >&2
 fi
 if [ -z "$python" ]; then
-    echo "nowplaying needs Python 3.9 or newer." >&2
+    echo "nowplaying needs Python 3.8 or newer." >&2
     [ "$os" = Darwin ] && echo "Install it with: xcode-select --install   (or: brew install python)" >&2
     exit 1
 fi

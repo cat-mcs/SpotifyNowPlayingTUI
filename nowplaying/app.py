@@ -156,8 +156,8 @@ class Screen:
 
 # ---- keyboard and mouse ----
 KEYS = {"\r": "enter", "\n": "enter", "\t": "tab", "\x7f": "backspace", "\b": "backspace", "\x1b": "esc"}
-KEYS |= {"\x1b[27u": "esc", "\x1b[5~": "pgup", "\x1b[6~": "pgdn", "\x1b[1~": "home", "\x1b[4~": "end"}
-KEYS |= {"\x1bOM": "queue", "\x1b[13;2u": "queue", "\x1b[27;2;13~": "queue"}  # shift+enter
+KEYS.update({"\x1b[27u": "esc", "\x1b[5~": "pgup", "\x1b[6~": "pgdn", "\x1b[1~": "home", "\x1b[4~": "end"})
+KEYS.update({"\x1bOM": "queue", "\x1b[13;2u": "queue", "\x1b[27;2;13~": "queue"})  # shift+enter
 for code, name in dict(A="up", B="down", C="right", D="left", H="home", F="end").items():
     KEYS["\x1b[" + code] = KEYS["\x1bO" + code] = name
 TOKEN = re.compile(

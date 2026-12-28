@@ -139,9 +139,8 @@ def mmss(secs):
 
 
 # ---- comparing names ----
-PLAIN = str.maketrans("$øłđðı", "solddi", "'’‘`") | str.maketrans(
-    {"æ": "ae", "œ": "oe", "þ": "th", "&": " and "}
-)
+PLAIN = str.maketrans("$øłđðı", "solddi", "'’‘`")
+PLAIN.update(str.maketrans({"æ": "ae", "œ": "oe", "þ": "th", "&": " and "}))
 INITIALS = re.compile(r"(?<=\b\w)\.(?=\w\b)")
 NOT_WORDS = re.compile(r"[\W_]+")
 

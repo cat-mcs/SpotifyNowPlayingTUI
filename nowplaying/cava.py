@@ -1,10 +1,10 @@
 """The spectrum's data: runs cava (https://github.com/karlstav/cava) and keeps it running."""
 
+import collections
 import os
 import shutil
 import subprocess
 import tempfile
-import threading
 import time
 
 from .common import MAC
@@ -28,96 +28,61 @@ mono_option = average
 monstercat = 1
 noise_reduction = 70
 """
-
-
 HINT = "install cava with your package manager"
 
 
 def available():  # never on macOS: cava there hears only a loopback device, not what the speakers play
-    return bool(shutil.which("cava")) and not MAC
+    return not MAC and bool(shutil.which("cava"))
 
 
-def runtime(name):
-    return os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", name)
-
-
-def methods():  # sound systems to try, the likeliest first
-    return ["pipewire", "pulse"] if os.path.exists(runtime("pipewire-0")) else ["pulse", "pipewire"]
-
-
-def launch(bars, top, stereo, method):
-    # settings of its own (mkstemp: a new name, readable by the user only), so that two copies of nowplaying
-    # never read each other's. cava reads them on starting: they go once it sends frames (see read), or stops
-    fd, path = tempfile.mkstemp(
-        prefix="nowplaying-cava-", suffix=".conf", dir=os.environ.get("XDG_RUNTIME_DIR")
-    )
-    with open(fd, "w") as f:
-        f.write(CONFIG.format(bars=bars, top=top, method=method, channels="stereo" if stereo else "mono"))
-    try:
-        p = subprocess.Popen(
-            ["cava", "-p", path],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            bufsize=0,
-        )
-    except OSError:
-        forget(path)
-        raise
-    p.conf = path
-    return p
-
-
-def forget(path):
-    try:
-        os.unlink(path)
-    except (OSError, TypeError):
-        pass
+def sound_systems():  # the likeliest first
+    pipewire = os.path.exists(os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "pipewire-0"))
+    return collections.deque(["pipewire", "pulse"] if pipewire else ["pulse", "pipewire"])
 
 
 class Cava:
-    QUIET = 3  # cava sends frames even in silence; none for this long = it hangs
-    methods = None  # shared: the one that worked last is tried first
+    QUIET = 3  # it sends frames even in silence: none for so many seconds means it hangs
+    methods = sound_systems()  # shared, so the one that worked last is tried first
 
     def __init__(self, bars, top, stereo):
-        if not Cava.methods:
-            Cava.methods = methods()
-        self.args = bars * (2 if stereo else 1), top, stereo
-        self.bars, self.stereo = bars, stereo
+        self.bars, self.top, self.stereo = bars, top, stereo
         self.proc = None
         self.pause = 0.2
         self.start()
 
     def start(self):
-        self.buf = b""
-        self.worked = False
+        self.buf, self.worked, self.retry = b"", False, None
         self.seen = time.monotonic()
-        self.retry = None
-        try:
-            self.proc = launch(*self.args, Cava.methods[0])
-        except OSError:
-            self.lost()
-
-    def stop(self):  # without waiting for it to finish
-        p, self.proc = self.proc, None
-        if not p:
-            return
-
-        def reap():
+        settings = CONFIG.format(
+            bars=self.bars * (2 if self.stereo else 1),
+            top=self.top,
+            channels="stereo" if self.stereo else "mono",
+            method=self.methods[0],
+        )
+        with tempfile.TemporaryFile("w") as f:  # it has no name, so there is nothing to clean up
+            f.write(settings)
+            f.seek(0)
             try:
-                p.wait(2)
-            except Exception:
-                p.kill()
-                p.wait()
-            p.stdout.close()
-            forget(getattr(p, "conf", None))
+                self.proc = subprocess.Popen(
+                    ["cava", "-p", f"/dev/fd/{f.fileno()}"],
+                    pass_fds=[f.fileno()],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    bufsize=0,
+                )
+            except OSError:
+                self.lost()
 
-        p.terminate()
-        threading.Thread(target=reap, daemon=True).start()
+    def stop(self):
+        if self.proc:
+            self.proc.kill()
+            self.proc.communicate()
+            self.proc = None
 
     def lost(self):  # e.g. PipeWire was restarted: try again, less and less often
         if not self.worked:
-            Cava.methods = Cava.methods[1:] + Cava.methods[:1]  # perhaps this cava or system lacks that one
+            self.methods.rotate()  # perhaps this cava or system lacks that one
         self.stop()
         self.retry = time.monotonic() + self.pause
         self.pause = min(15, self.pause * 2)
@@ -135,19 +100,17 @@ class Cava:
             self.lost()
             return None
         self.seen = time.monotonic()
-        if getattr(self.proc, "conf", None):  # it sends frames, so it has read its settings: they can go
-            forget(self.proc.conf)
-            self.proc.conf = None
         *frames, self.buf = (self.buf + chunk).split(b"\n")
-        if not frames:
+        bars = [max(1, int(x)) for x in frames[-1].split(b";") if x.isdigit()] if frames else []
+        if len(bars) < 2:
             return None
-        try:
-            vals = [max(1, int(x)) for x in frames[-1].split(b";") if x]
-        except ValueError:
-            return None
-        if len(vals) != self.args[0]:
-            return None
-        self.pause = 1
-        self.worked = True
-        # cava lists the left channel reversed (bass in the middle), then the right
-        return (vals[self.bars - 1 :: -1], vals[self.bars :]) if self.stereo else (vals, vals)
+        self.pause, self.worked = 1, True
+        if not self.stereo:
+            bars = self.spread(bars)
+            return bars, bars
+        half = len(bars) // 2  # the left channel comes first, reversed: with the bass in the middle
+        return self.spread(bars[half - 1 :: -1]), self.spread(bars[half:])
+
+    def spread(self, bars):  # cava sends no more than 256 in all, however many it is asked for
+        n = len(bars)
+        return bars if n == self.bars else [bars[i * n // self.bars] for i in range(self.bars)]

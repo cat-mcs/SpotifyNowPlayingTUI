@@ -57,12 +57,14 @@ fi
 mkdir -p "$data/nowplaying" "$bin"
 rm -f "$data/nowplaying/"*.py
 cp "$here/nowplaying/"*.py "$data/nowplaying/"
+cache=${XDG_CACHE_HOME:-"$HOME/.cache"}
+rm -f "$cache/nowplaying-library.jsonl" "$cache/nowplaying-library.stamp" # from versions before SQLite
 cat > "$bin/nowplaying" <<EOF
 #!$python
 import sys
 
 sys.path.insert(0, "$data")
-from nowplaying.__main__ import main
+from nowplaying.app import main
 
 main()
 EOF

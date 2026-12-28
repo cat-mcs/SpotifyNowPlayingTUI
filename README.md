@@ -124,9 +124,10 @@ Press `c` once more and the background takes the cover's hue too, as light as yo
 | `cava.py`, `designs.py` | spectrum data and styles (Linux) |
 | `theme.py` | colours, from the terminal's theme and the album cover |
 | `extras.py` | cover art and lyrics |
-| `library.py` | the library pane |
-| `spotify_db.py`, `protobuf.py` | read the Spotify app's local database; never write to it |
-| `search.py` | search over that data |
+| `pane.py` | the library pane: its two columns, keys and mouse |
+| `library.py` | the list Spotify is playing from, and the titles of its songs |
+| `spotify_db.py`, `protobuf.py` | copy your library out of the Spotify app's database, which is never written to |
+| `search.py` | that copy, and the search over it |
 | `online.py` | online search, artists and albums |
 | `upnext.py` | the queue |
 

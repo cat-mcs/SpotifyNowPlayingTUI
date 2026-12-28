@@ -1,6 +1,6 @@
-"""The queue. Spotify's local controls have no "add to queue", so nowplaying keeps its own: just before a song ends it
-starts the next one in the queue, and after the last one it goes back to the playlist, where that was left.
-It only works while nowplaying is open, and Spotify's own queue screen does not show it.
+"""The queue. Spotify's local controls have no "add to queue", so nowplaying keeps its own: just before a song
+ends it starts the next one in the queue, and after the last one it goes back to the playlist, where that was
+left. It only works while nowplaying is open, and Spotify's own queue screen does not show it.
 """
 
 import random
@@ -8,33 +8,28 @@ import time
 
 
 class UpNext:
-    LEAD = 1.4  # seconds before the end: how long Spotify takes to obey (see Player.open)
+    LEAD = 1.4  # seconds before the end: how long Spotify takes to obey (see Request.open_in_list)
 
-    def __init__(self, play, lib):
-        self.play, self.lib = play, lib  # play(track id, context uri, False)
-        self.items = []
-        self.version = 0  # items: dict(tid, uri, name)
+    def __init__(self, lib, play):
+        self.lib, self.play = lib, play  # play(id of a song, address of the list to play it from)
+        self.items = []  # such pairs
         self.mine = set()  # ids of the queued song that is on
-        self.resume = None  # (context, ids, song) to go back to
+        self.resume = None  # (address, ids, song) of the list to go back to
         self.moved = -99.0  # when we last changed the song
-        self.song = None
-        self.left = 1e9
+        self.song, self.left = None, 1e9  # what is on, and for how many seconds
         self.done = None  # the song already dealt with
         self.shuffle = self.wrap = False
 
-    def place(self, tid):
-        return next(
-            (n for n, e in enumerate(self.items, 1) if e["tid"] == tid), 0
-        )  # 1 = next, 0 = not queued
+    def place(self, tid):  # 1 = next, 0 = not queued
+        return next((n for n, (queued, _) in enumerate(self.items, 1) if queued == tid), 0)
 
-    def toggle(self, tid, uri, name):  # add, or take out again -> True if added
+    def toggle(self, tid, uri):  # add, or take out again -> True if added
         at = self.place(tid)
-        self.version += 1
         if at:
             del self.items[at - 1]
-            return False
-        self.items.append(dict(tid=tid, uri=uri, name=name))
-        return True
+        else:
+            self.items.append((tid, uri))
+        return not at
 
     def take(self, tid):  # play this one now
         at = self.place(tid)
@@ -70,34 +65,28 @@ class UpNext:
 
     def advance(self, song):  # song = the one that ends now
         if song not in self.mine and not (self.resume and self.moving()):
-            ctx = self.lib.ctx
-            ids = self.lib.local.lists.get(ctx, ("", ()))[1] or next(
-                (v["ids"] for v in self.lib.views if v["uri"] == ctx), ()
-            )
-            self.resume = (ctx, ids, song) if ids else None
-        self.done = song
-        self.moved = time.monotonic()
-        self.version += 1
+            ids = self.lib.songs(self.lib.ctx)
+            self.resume = (self.lib.ctx, ids, song) if ids else None
+        self.done, self.moved = song, time.monotonic()
+        self.lib.changed()
         if self.items:
-            e = self.items.pop(0)
-            self.mine = self.lib.same(e["tid"])
-            self.play(e["tid"], e["uri"], False)
+            tid, uri = self.items.pop(0)
+            self.mine = self.lib.same(tid)
+            self.play(tid, uri)
             return
         back, self.resume, self.mine = self.resume, None, set()
         tid = back and self.after(*back)
         if tid:
-            self.play(tid, back[0], False)
+            self.play(tid, back[0])
 
-    def follow(
-        self, ctx, ids, song
-    ):  # Spotify will play nothing after this song: go on with its list from here
-        self.resume, self.mine = (ctx, ids, song), self.lib.same(song)
+    def follow(self, uri, ids, song):  # go on with this list, as Spotify will play nothing after the song
+        self.resume, self.mine = (uri, ids, song), self.lib.same(song)
 
-    def after(self, ctx, ids, song):  # the song to go back to
+    def after(self, uri, ids, song):  # the song to go back to
         ok = lambda i: not self.lib.gone(i)
         if self.shuffle:
             rest = [i for i in ids if ok(i) and self.lib.real(i) != self.lib.real(song)]
             return random.choice(rest) if rest else None
         at = self.lib.where(song, ids)
-        at = -1 if at is None else at
-        return next((i for i in [*ids[at + 1 :], *(ids if self.wrap else ())] if ok(i)), None)
+        rest = ids if at is None else ids[at + 1 :]
+        return next((i for i in [*rest, *(ids if self.wrap else ())] if ok(i)), None)

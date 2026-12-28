@@ -1,172 +1,138 @@
-"""The music player, in MPRIS terms: what is playing, the controls, and starting a song from a list.
-On Linux that goes over D-Bus (dbus.py), on macOS over Apple events (mac.py); both answer the same questions.
-Nothing here blocks the drawing loop: every call to the player is made from a thread of this module.
+"""What is playing, the controls, and starting a song from a list. dbus.py (Linux) and mac.py do the talking,
+both in the terms of MPRIS (https://specifications.freedesktop.org/mpris-spec/latest/), with times in
+millionths of a second. A player may take its time to answer, so it is only ever asked from the threads of
+this module.
 """
 
 import queue
 import threading
 import time
 
-from .common import MAC, debug
+from .common import MAC, background, debug
 
 if MAC:
     from . import mac as backend
 else:
     from . import dbus as backend
 
-OBJ, IFACE = "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player"
-PROPS, PREFIX = "org.freedesktop.DBus.Properties", "org.mpris.MediaPlayer2."
 LOOPS = ["None", "Playlist", "Track"]  # the order r goes through them
 
 
-def alone(context):
-    """Spotify on Linux can't start a song in Liked Songs (seen in 1.2.95): whatever the address, it loads the song's
-    album, at times on another song. So it is asked for the song alone, and the queue sees to what comes after it.
-    The whole list, opened without a song, does play."""
-    return not MAC and bool(context) and context.endswith(":collection")
+def is_spotify(name):  # the app itself: not spotifyd, or another client with spotify in its name
+    return (name or "").split(".")[0] == "spotify"
 
 
-class Value:  # a D-Bus variant: its type and value
-    def __init__(self, sig, v):
-        self.sig, self.v = sig, v
-
-    def unpack(self):
-        return self.v
-
-
-def call(svc, iface, method, sig=None, *args, path=OBJ):  # the answer as a tuple, or None if it failed
-    return backend.call(svc, iface, method, sig, *args, path=path)
+def alone(uri):
+    """Spotify on Linux can't start a song in Liked Songs (seen in 1.2.95): whatever the address, it loads the
+    song's album, at times on another song. So it is asked for the song alone, and the queue sees to what
+    comes after it. The whole list, opened without a song, does play."""
+    return not MAC and bool(uri) and uri.endswith(":collection")
 
 
-def problem():  # why no player can be reached, for the screen; None if nothing is wrong
-    return backend.problem()
+def props(name):
+    got = backend.props(name)
+    return got and {"Metadata": {}, **got, "read_at": time.monotonic()}
 
 
-def is_spotify(svc):  # the Spotify app itself: not spotifyd and other clients that also have it in their name
-    return (svc or "").split(".")[3:4] == ["spotify"]
-
-
-def props(svc):
-    out = call(svc, PROPS, "GetAll", "(s)", IFACE)
-    return {"Metadata": {}, **out[0], "read_at": time.monotonic()} if out else None
-
-
-def pick():  # the player to show: one that's playing, then Spotify
-    out = call("org.freedesktop.DBus", "org.freedesktop.DBus", "ListNames", path="/org/freedesktop/DBus")
-    best = None
-    for svc in (n for n in (out[0] if out else ()) if n.startswith(PREFIX)):
-        p = props(svc)
-        if not p:
-            continue
-        score = (p.get("PlaybackStatus") == "Playing") * 2 + is_spotify(svc)
-        if best is None or score > best[0]:
-            best = score, svc, p
-    return best[1:] if best else (None, None)
+def pick():
+    """The player to show and its properties: one that is playing, or else Spotify."""
+    found = [(name, p) for name in backend.players() if (p := props(name))]
+    rank = lambda f: 2 * (f[1].get("PlaybackStatus") == "Playing") + is_spotify(f[0])
+    return max(found, key=rank, default=(None, None))
 
 
 def playing_id(p):
-    return str((p or {}).get("Metadata", {}).get("mpris:trackid", "")).split("/")[-1]
+    return str(p["Metadata"].get("mpris:trackid", "")).split("/")[-1]
+
+
+def ended(p):  # Spotify sits at the end of a song that nothing followed: it has nothing loaded
+    return 0 < (p["Metadata"].get("mpris:length") or 0) <= (p.get("Position") or 0)
 
 
 class Clock:
-    """Seconds into the song: runs on smoothly between readings, and by itself when Spotify wrongly reports 0."""
+    """Seconds into the song: runs on between two readings, and by itself while Spotify wrongly reports 0."""
 
     def __init__(self):
         self.track = None
         self.base = self.when = 0.0
         self.running = False
 
-    def now(self):
-        return self.base + (time.monotonic() - self.when if self.running else 0)
+    def at(self, when):
+        return self.base + (when - self.when if self.running else 0)
 
     def read(self, p, track):
-        at = p["read_at"]
-        if (track, at) != (self.track, self.when):
+        when = p["read_at"]
+        if (track, when) != (self.track, self.when):
             pos = (p.get("Position") or 0) / 1e6
             if not pos and track == self.track:
-                pos = self.base + (at - self.when if self.running else 0)
-            self.track, self.base, self.when = track, pos, at
+                pos = self.at(when)
+            self.track, self.base, self.when = track, pos, when
             self.running = p.get("PlaybackStatus") == "Playing"
-        return self.now()
+        return self.at(time.monotonic())
 
 
 class Player:
     HOLD = 4  # Spotify takes a second or two to report a value it was given
 
-    def __init__(self):
-        self.cur = (None, None)  # (service, properties)
-        self.poke = threading.Event()
-        self.pending = {}
+    def __init__(self, lib):
+        self.lib = lib  # knows which songs can be played, and under which ids
+        self.refused = lambda tid: None  # told when a song turns out not to be available
+        self.cur = None, None  # what pick() last found
+        self.poke = threading.Event()  # look again now, not in a second
         self.todo = queue.SimpleQueue()
-        self.loop_song = None
-        self.loop_at = self.song_at = 0.0
-        self.song = None
-        self.request = 0  # number of the latest play(); older ones stop when it changes
-        self.same = lambda tid: {tid}  # the ids Spotify may report for a song
-        self.playable = lambda tid: True  # may take a moment; only asked when a song does not start
-        self.refused = lambda tid: None  # told when a song turns out to be unavailable
-        self.songs = lambda context: []  # the ids of a list's songs, in order, if known
-        self.gone = lambda tid: False  # known to be unavailable
-        self.half = False  # the last request was the first of a pair: Spotify has no list loaded
+        self.pending = {}  # property -> (the value it was given here, until when to believe that)
+        self.song, self.song_at = None, 0.0
+        self.looped = -99.0  # when 'repeat song' was last seen on
+        self.request = None  # the latest one to start a song: older ones give up
+        self.half = False  # its list is not loaded yet, see Request.open_in_list()
+        self.shuffle = False  # as it should be once the song is on, see Request.hold_shuffle()
 
     def start(self):
-        for job in (self.watch, self.listen, self.work):
-            threading.Thread(target=job, daemon=True).start()
-
-    # ---- following the player ----
-    def listen(self):  # the player announces changes: look at once instead of within a second
-        try:
-            backend.listen(self.poke.set)
-        except Exception:
-            debug("listening to the player")  # the once-a-second look still works
+        background(self.watch)
+        background(self.work)
+        background(backend.listen, self.poke.set)  # players announce changes. Without: a look every second
 
     def watch(self):
         while True:
             try:
-                cur = self.cur = pick()
-                if cur[0]:
-                    self.keep_repeat(*cur)
+                self.cur = pick()
+                if self.cur[0]:
+                    self.keep_repeat(*self.cur)
             except Exception:
-                debug("following the player")  # never let this stop the updates
+                debug("following the player")
             self.poke.wait(1)
             self.poke.clear()
             time.sleep(0.02)  # changes come in bursts
 
-    def snapshot(self):  # what to show: values just set here win until the player agrees
-        svc, p = self.cur
-        if svc:
-            for name, (v, until) in list(self.pending.items()):
-                if time.monotonic() > until or p.get(name) == v:
-                    self.pending.pop(name, None)
-                else:
-                    p = {**p, name: v}
-        return svc, p
-
-    def wanted(self, name, default):
-        v, until = self.pending.get(name, (None, 0))
-        return v if time.monotonic() < until else default
-
-    def keep_repeat(self, svc, p):  # Spotify drops 'repeat song' to 'repeat all' on a skip: put it back
-        song = playing_id(p)
-        now = time.monotonic()
-        loop = p.get("LoopStatus")
+    def keep_repeat(self, name, p):
+        """Spotify drops 'repeat song' to 'repeat all' on a skip: put it back."""
+        now, song = time.monotonic(), playing_id(p)
         if song != self.song:
             self.song, self.song_at = song, now
-        if not is_spotify(svc) or "LoopStatus" in self.pending:
-            self.loop_song = None
-            return  # just changed with r
-        if loop == "Track":
-            self.loop_song, self.loop_at = song, now
-        elif (
-            self.loop_song and now - self.loop_at < 4 and now - self.song_at < 2.5
-        ):  # the drop can come after the new song
-            self.loop_song = None
-            self.set(svc, "LoopStatus", "s", "Track")
-        else:
-            self.loop_song = None  # switched off in Spotify itself
+        looped, self.looped = self.looped, -99.0
+        if is_spotify(name) and "LoopStatus" not in self.pending:  # else it was changed with r just now
+            if p.get("LoopStatus") == "Track":
+                self.looped = now
+            elif now - looped < 4 and now - self.song_at < 2.5:  # the drop may come after the new song
+                self.set(name, "LoopStatus", "Track")
 
-    # ---- controls ----
-    def work(self):  # one at a time, in the order the keys were pressed
+    def snapshot(self):
+        """The player to show. Values just set here count until it reports them itself."""
+        name, p = self.cur
+        if name:
+            for prop, (value, until) in list(self.pending.items()):
+                if time.monotonic() > until or p.get(prop) == value:
+                    self.pending.pop(prop, None)
+                else:
+                    p = {**p, prop: value}
+        return name, p
+
+    def wanted(self, prop, default):  # the value it was given just now, if any
+        value, until = self.pending.get(prop, (None, 0))
+        return value if time.monotonic() < until else default
+
+    # ---- controls: done one at a time, in the order the keys were pressed ----
+    def work(self):
         while True:
             job = self.todo.get()
             try:
@@ -175,191 +141,170 @@ class Player:
                 debug("a control")
             self.poke.set()
 
-    def set(self, svc, name, sig, v):
-        self.pending[name] = v, time.monotonic() + self.HOLD
-        call(svc, PROPS, "Set", "(ssv)", IFACE, name, Value(sig, v))
+    def do(self, method, *args):
+        name = self.cur[0]
+        if name:
+            self.todo.put(lambda: backend.do(name, method, *args))
 
-    def control(self, method):  # PlayPause, Next, Previous
-        svc = self.cur[0]
-        if svc:
-            self.todo.put(lambda: call(svc, IFACE, method))
+    def put(self, prop, value):
+        name = self.cur[0]
+        if name:
+            self.pending[prop] = value, time.monotonic() + self.HOLD  # shown at once
+            self.todo.put(lambda: self.set(name, prop, value))
 
-    def put(self, name, sig, v):
-        svc = self.cur[0]
-        if not svc:
+    def set(self, name, prop, value):
+        self.pending[prop] = value, time.monotonic() + self.HOLD
+        backend.put(name, prop, value)
+
+    def adjust(self, k):  # the keys for seeking, volume, shuffle and repeat
+        name, p = self.snapshot()
+        if not name:
             return
-        self.pending[name] = v, time.monotonic() + self.HOLD
-        self.todo.put(lambda: self.set(svc, name, sig, v))
-
-    def adjust(self, k):  # the keys for seek, volume, shuffle, repeat
-        svc, p = self.cur
-        if not svc:
-            return
-
-        def now(name, default):
-            return self.wanted(name, p.get(name, default))
-
         if k in ",.<>":
-            self.todo.put(lambda: call(svc, IFACE, "Seek", "(x)", 5_000_000 if k in ".>" else -5_000_000))
+            self.do("Seek", 5_000_000 if k in ".>" else -5_000_000)
         elif k in "+=-":
-            self.volume(now("Volume", 1.0) + (-0.05 if k == "-" else 0.05))
+            self.volume(p.get("Volume", 1.0) + (-0.05 if k == "-" else 0.05))
         elif k == "z":
-            self.put("Shuffle", "b", not now("Shuffle", False))
+            self.shuffle = not p.get("Shuffle")
+            self.put("Shuffle", self.shuffle)
         else:
-            modes = [m for m in LOOPS if m in (p.get("LoopModes") or LOOPS)]
-            was = now("LoopStatus", "None")
-            self.put(
-                "LoopStatus", "s", modes[(modes.index(was) + 1) % len(modes)] if was in modes else "None"
-            )
+            modes = [m for m in LOOPS if m in p.get("LoopModes", LOOPS)]
+            was = p.get("LoopStatus", "None")
+            self.put("LoopStatus", modes[(modes.index(was) + 1) % len(modes)] if was in modes else "None")
 
-    def volume(self, v):
-        self.put("Volume", "d", round(max(0.0, min(1.0, v)), 2))
+    def volume(self, part):
+        self.put("Volume", round(max(0.0, min(1.0, part)), 2))
 
-    def seek(self, part):  # to this fraction of the song
-        svc, p = self.cur
-        m = p["Metadata"] if svc else {}
-        n = m.get("mpris:length")
-        if n:
-            self.todo.put(
-                lambda: call(
-                    svc, IFACE, "SetPosition", "(ox)", m["mpris:trackid"], int(n * max(0, min(0.999, part)))
-                )
-            )
+    def seek(self, part):
+        m = self.cur[1]["Metadata"] if self.cur[0] else {}
+        if m.get("mpris:length"):
+            self.do("SetPosition", m["mpris:trackid"], int(m["mpris:length"] * max(0, min(0.999, part))))
 
-    # ---- starting a song ----
-    def play(
-        self, tid, context, following, first=None, here=True
-    ):  # tid None = the whole context; following = it's the next track; here = Spotify plays from this context
-        svc = self.cur[0]
-        if not svc:
+    def play(self, tid, uri, ids=(), following=False, here=True):
+        """Start a song of a list, or with tid None the list. ids: its songs as far as they are known,
+        following: it is the next song anyway, here: the list is what Spotify is playing from."""
+        if self.cur[0]:
+            self.request = Request(self, tid, uri, ids, following, here)
+            background(self.request.run)
+
+
+class Request:
+    """One go at starting a song, for as long as no newer one is made."""
+
+    def __init__(self, player, tid, uri, ids, following, here):
+        self.player, self.lib, self.name = player, player.lib, player.cur[0]
+        self.tid, self.uri, self.ids, self.following, self.here = tid, uri, ids, following, here
+
+    def stale(self):
+        return self.player.request is not self
+
+    def props(self):
+        return props(self.name) or {"Metadata": {}}
+
+    def do(self, method, *args):
+        backend.do(self.name, method, *args)
+
+    def run(self):
+        self.player.shuffle = shuffle = bool(self.player.wanted("Shuffle", self.props().get("Shuffle")))
+        if not shuffle and not self.tid:  # the whole list, in order: from its first song
+            self.tid = next((i for i in self.ids if not self.lib.gone(i)), None)
+        self.following = self.following and not shuffle
+        self.open()
+        if is_spotify(self.name):
+            self.hold_shuffle()
+
+    def open(self):
+        p = self.props()
+        right = self.lib.same(self.tid) if self.tid else set()
+        sound = self.here and not self.player.half and not ended(p)  # what plays has its list behind it
+        if sound and playing_id(p) in right:  # it is on already: from the top
+            self.do("SetPosition", p["Metadata"]["mpris:trackid"], 0)
+            if p.get("PlaybackStatus") != "Playing":
+                self.do("Play")
+            self.player.poke.set()
             return
-        self.request += 1
-        me = self.request
+        plain = not p.get("Shuffle") and p.get("LoopStatus") != "Track"
+        if self.following and sound and plain and not alone(self.uri):
+            self.do("Next")  # no need to load the list again
+            if self.started(p, 1.5) in right or self.stale():
+                return
+        if self.tid and self.uri and not alone(self.uri):
+            # the song alone is the last resort: nothing would play after it
+            if self.open_in_list(right) or self.stale() or self.send(self.uri, 3):
+                return
+        for _ in range(2):
+            if self.stale() or self.send("spotify:track:" + self.tid if self.tid else self.uri, 1.5):
+                return
 
-        def run():
-            want = bool(self.wanted("Shuffle", (props(svc) or {}).get("Shuffle")))
-            # the whole list, in order: start at its first song
-            song = first if not tid and first and not want else tid
-            self.open(svc, me, song, context, following and not want, here)
-            if is_spotify(svc):
-                self.hold_shuffle(svc, me, want)
+    def send(self, uri, secs, again=True):  # -> the song that starts, or None
+        before = self.props()
+        if self.stale():
+            return None
+        self.do("OpenUri", uri)
+        song = self.started(before, secs, again)
+        if song:
+            self.player.half = False
+        return song
 
-        threading.Thread(target=run, daemon=True).start()
-
-    def ended(self, p):  # Spotify sits at the end of a song that nothing followed: it has nothing loaded
-        n = p.get("Metadata", {}).get("mpris:length") or 0
-        return n > 0 and (p.get("Position") or 0) >= n
-
-    def started(self, svc, me, old, secs, again=True):
-        # wait for another song, or (again) the same one from the top -> its id, or None
+    def started(self, before, secs, again=True):
+        """Wait for another song, or with again the same one from the top -> its id, or None."""
         end = time.monotonic() + secs
-        song, at = playing_id(old), old.get("Position") or 0
-        while time.monotonic() < end and me == self.request:
+        song, at = playing_id(before), before.get("Position") or 0
+        while time.monotonic() < end and not self.stale():
             time.sleep(0.1)
-            p = props(svc) or {}
+            p = self.props()
             now, pos = playing_id(p), p.get("Position") or 0
-            if now and not self.ended(p) and (now != song or (again and pos < at - 1_000_000)):
-                self.poke.set()
+            if now and not ended(p) and (now != song or (again and pos < at - 1_000_000)):
+                self.player.poke.set()
                 return now
             at = max(at, pos)
         return None
 
-    def open(self, svc, me, tid, context, following, here=True):
-        right = self.same(tid) if tid else set()
-        p = props(svc) or {}
-        sound = here and not self.half and not self.ended(p)  # what plays has its list behind it
-        if tid and sound and playing_id(p) in right:  # already on: from the top
-            call(svc, IFACE, "SetPosition", "(ox)", p["Metadata"]["mpris:trackid"], 0)
-            if p.get("PlaybackStatus") != "Playing":
-                call(svc, IFACE, "Play")
-            self.poke.set()
-            return
-        if (
-            following
-            and sound
-            and not alone(context)
-            and not p.get("Shuffle")
-            and p.get("LoopStatus") != "Track"
-        ):
-            call(svc, IFACE, "Next")  # no need to load the playlist again
-            if self.started(svc, me, p, 1.5) in right or me != self.request:
-                return
-
-        def send(uri, secs, again=True):  # -> the song that starts, or None
-            old = props(svc) or {}
-            if me != self.request:
-                return None  # a newer pick took over
-            call(svc, IFACE, "OpenUri", "(s)", uri)
-            return self.started(svc, me, old, secs, again)
-
-        if tid and context and not alone(context):
-            if self.open_in_list(svc, me, tid, context, right, send) or me != self.request:
-                return
-            # the song alone is the last resort: nothing would play after it
-            if send(context, 3) or me != self.request:
-                self.half = False
-                return
-        uri = "spotify:track:" + tid if tid else context
-        for _ in range(2):
-            if send(uri, 1.5) or me != self.request:
-                self.half = False
-                return
-
-    def open_in_list(self, svc, me, tid, context, right, send):  # -> True if a song of the list plays
+    def open_in_list(self, right):  # -> True if a song of the list plays
         """Spotify on Linux (seen in 1.2.95) has three faults here, so where it lands is checked:
         - the first OpenUri for a song in a list fails and unloads what was loaded; the second, 0.7 s later or
           more, works. So they go in pairs: to stop after the first leaves nothing to play next.
         - it counts the unavailable songs, then leaves them out: the song after n of them starts n songs late.
           So an earlier one is asked for.
         - with shuffle on, the first place in the list means any song."""
-        ids = self.songs(context)
-        can = [i for i in ids if i in right or not self.gone(i)]
-        want = next((n for n, i in enumerate(can) if i == tid), None)
-        if want is None:
-            want = next((n for n, i in enumerate(can) if i in right), None)
-        ask = None if want is None or MAC else want  # the place to ask for
+        can = [i for i in self.ids if i in right or not self.lib.gone(i)]
+        want = next((can.index(i) for i in (self.tid, *right) if i in can), None)
+        ask = None if MAC else want  # the place to ask for
         landed = None
-        for tries in range(3):
-            if me != self.request:
+        for attempt in range(3):
+            if self.stale():
                 return False
-            if tries and not self.playable(tid):
-                self.refused(tid)
+            if attempt and not self.lib.playable(self.tid):  # may ask the web, so only when it did not start
+                self.player.refused(self.tid)
                 return landed is not None  # asking again only does harm
-            if ask == 0 and (props(svc) or {}).get("Shuffle"):
-                call(svc, PROPS, "Set", "(ssv)", IFACE, "Shuffle", Value("b", False))  # play() puts it back
+            if ask == 0 and self.props().get("Shuffle"):
+                backend.put(self.name, "Shuffle", False)  # hold_shuffle() puts it back
                 end = time.monotonic() + 2
-                while (props(svc) or {}).get("Shuffle") and time.monotonic() < end:
+                while self.props().get("Shuffle") and time.monotonic() < end:
                     time.sleep(0.1)
-            uri = "spotify:track:%s?context=%s" % (tid if ask is None else ids[ask], context)
-            self.half = True
-            landed = send(uri, 0.8, False) or send(uri, 2.5)
-            if me != self.request:
-                return False
-            if landed is None:
+            uri = f"spotify:track:{self.tid if ask is None else self.ids[ask]}?context={self.uri}"
+            self.player.half = True
+            landed = self.send(uri, 0.8, False) or self.send(uri, 2.5)
+            if not landed:
                 continue
-            self.half = False
             for _ in range(6):  # sometimes another song of the list starts first
                 if landed in right:
                     return True
                 time.sleep(0.1)
-                landed = playing_id(props(svc)) or landed
-            at = next((n for n, i in enumerate(can) if landed in self.same(i)), None)
+                landed = playing_id(self.props()) or landed
+            at = next((n for n, i in enumerate(can) if landed in self.lib.same(i)), None)
             if ask is None or at is None:
                 return True  # leave it be: another song of the list
-            ask = max(0, min(len(ids) - 1, ask + want - at))  # as far off as this one was
+            ask = max(0, min(len(self.ids) - 1, ask + want - at))  # as far off as this one was
         return landed is not None
 
-    def hold_shuffle(
-        self, svc, me, want
-    ):  # Spotify remembers shuffle per playlist and flips it on loading one
-        end = time.monotonic() + 3
-        sets = 0
-        while time.monotonic() < end and me == self.request and sets < 3:
-            if self.wanted("Shuffle", want) != want:
-                return  # z was pressed meanwhile
-            if bool((props(svc) or {}).get("Shuffle")) != want:
-                sets += 1
-                self.set(svc, "Shuffle", "b", want)
-                self.poke.set()
+    def hold_shuffle(self):  # Spotify remembers shuffle per playlist, and flips it on loading one
+        end, tries = time.monotonic() + 3, 0
+        while time.monotonic() < end and not self.stale() and tries < 3:
+            want = self.player.shuffle  # z may be pressed meanwhile
+            if bool(self.props().get("Shuffle")) != want:
+                tries += 1
+                self.player.set(self.name, "Shuffle", want)
+                self.player.poke.set()
                 time.sleep(0.4)
             time.sleep(0.1)

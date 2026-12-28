@@ -1,11 +1,6 @@
-"""Entry point: python3 -m nowplaying, or the nowplaying command."""
+"""python3 -m nowplaying"""
 
-
-def main():
-    from .app import main
-
-    main()
-
+from .app import main
 
 if __name__ == "__main__":
     main()

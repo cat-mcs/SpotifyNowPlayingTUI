@@ -28,7 +28,7 @@ covers = ["Pillow"]
 gobject = ["PyGObject"]
 
 [project.scripts]
-nowplaying = "nowplaying.__main__:main"
+nowplaying = "nowplaying.app:main"
 
 [tool.setuptools]
 packages = ["nowplaying"]

@@ -13,43 +13,20 @@ import sys
 import termios
 import time
 import tty
+from collections import deque
 
 from . import __version__, cava
-from .common import MAC, clean, clip, fit, load_text, mmss, save_text, width, wrap
-from .designs import (
-    DESIGNS,
-    KEYW,
-    PILLS,
-    B,
-    R,
-    blocks,
-    fg,
-    key,
-    saved_design,
-    saved_view,
-)
+from .common import MAC, clean, fit, load_text, mmss, save_text, width, wrap
+from .designs import DESIGNS, TRAIL
 from .extras import Cover, Lyrics, cell_size, reader
-from .library import Pane
-from .player import Clock, Player, backend, is_spotify, pick, playing_id, problem
-from .theme import blend, detect, recall, theme, tint, tint_background
+from .library import Library
+from .pane import ICON, Pane
+from .player import Clock, Player, backend, is_spotify, pick, playing_id
+from .spotify_db import database
+from .theme import B, R, blend, detect, recall, theme, tint, tint_background
 
-
-def colours():  # the escape codes the library and the lyrics are drawn with
-    bg = lambda c: "\x1b[48;2;%d;%d;%dm" % c
-    t = theme
-    return dict(
-        R=R,
-        B=B,
-        mauve=fg(t.accent),
-        lav=fg(t.second),
-        text=fg(t.text),
-        dim=fg(t.dim),
-        green=fg(t.good),
-        off=fg(t.off),
-        line=fg(t.dim),
-        sel=bg(t.sel),
-        sel2=bg(t.sel2),
-    )
+LABEL, PILLS = 10, 32  # cells of the column of labels, and pills in a bar where there is room
+LOOPS = {"Track": "repeat song", "Playlist": "repeat all"}
 
 
 # ---- layout ----
@@ -58,14 +35,14 @@ class Layout:
 
     def __init__(self, band, listing):
         cols, full = shutil.get_terminal_size()
-        self.cols, self.full = cols, full = cols or 80, full or 24  # some consoles report 0 x 0
-        self.rows, self.w, self.box = full, max(20, cols - 4), None
+        cols, full = cols or 80, full or 24  # some consoles report 0 x 0
+        self.full, self.rows, self.w, self.box = full, full, max(20, cols - 4), None
         # No band (lyrics hidden, and no spectrum): the track info needs only its own rows, so it goes across
         # the top and the library takes the rest of the window. Too short for that: beside it, as usual.
         stacked = listing and not band and full >= 28 and cols >= 44
         if stacked:
-            head = 11 if full >= 50 else 9 if full >= 36 else 6
-            self.rows = head + 3  # the info, a rule, a blank line and the keys
+            self.head = 11 if full >= 50 else 9 if full >= 36 else 6
+            self.rows = self.head + 3  # the info, a rule, a blank line and the keys
             self.box = 3, self.rows + 2, self.w, full - self.rows - 1
         elif listing and cols >= 100 and full >= 12:  # wide: library on the right
             lw = min(110, (cols - 7) * 55 // 100)
@@ -76,116 +53,76 @@ class Layout:
             self.box = 3, self.rows + 2, self.w, full - self.rows - 1
         self.side = bool(self.box and self.box[1] == 1)
         if not stacked:  # short panes drop the status and album rows
-            head = 11 if self.rows >= 40 else 9 if self.rows >= 26 else 6 if self.rows >= 20 else 4
-        self.head = head
+            self.head = 11 if self.rows >= 40 else 9 if self.rows >= 26 else 6 if self.rows >= 20 else 4
         cw, ch = cell_size()
         self.art = -(-(self.head - 1) * ch // cw)  # columns for a square cover, at the right edge
         if self.head < 6 or self.w - self.art - 2 < 42:
             self.art = 0
         self.text = self.w - (self.art + 2 if self.art else 0)
-        self.half = (
-            max(0, (self.rows - self.head - 4) // 2) if band else 0
-        )  # band rows above / below its centre line
-        self.chars = min(256, self.w)
+        self.half = max(0, (self.rows - self.head - 4) // 2) if band else 0  # half the rows of the band
 
 
-def info(svc, p, secs, lay, design, queued=0, spectrum=True):
-    # -> (lines, key hints, {line number: (bar name, its length)})
-    w = lay.text
-    div = fg(theme.dim) + "─" * lay.w + R
-    vw = max(8, w - KEYW)
-    if not svc:
-        hint = problem() or "start %s and press play" % ("Spotify or Music" if MAC else "Spotify")
-        lines = [div, key("Music") + fg(theme.dim) + "Nothing playing" + R]
-        lines += [key("") + fg(theme.dim) + part + R for part in wrap(hint, max(8, w - KEYW))[:3]]
-        return lines, "", {}
-    m = p["Metadata"]
-    status = p.get("PlaybackStatus", "Stopped")
-    playing = status == "Playing"
-    title = clean(m.get("xesam:title")) or "Unknown"
-    artist = clean(", ".join(m.get("xesam:artist") or [])) or "Unknown artist"
-    length = (m.get("mpris:length") or 0) / 1e6
-    loop = p.get("LoopStatus", "None")
-    vol = p.get("Volume")
-    times = mmss(secs) + " / " + (mmss(length) if length else "--:--")
-    pills = max(8, min(PILLS, w - KEYW - len(times) - 2))  # shrink in narrow panes
-    icon = fg(theme.good) + "󰐊" if playing else fg(theme.warn) + "󰏤"
-    on = lambda yes, s: fg(theme.second if yes else theme.dim) + s + R
-    track = key("Track") + fg(theme.accent) + B + fit(title, vw) + R
-    by = key("Artist") + fg(theme.second) + fit(artist, vw) + R
-    at = (
-        key("Time")
-        + blocks(round(pills * secs / length) if length else 0, pills, theme.accent)
-        + "  "
-        + fg(theme.second)
-        + times
-        + R
-    )
+def label(name):
+    return f"{theme.accent}{name:<{LABEL}}{R}"
+
+
+def pills(n, total, colour):
+    return f"{colour}{'■' * n}{theme.off}{'□' * (total - n)}{R}"
+
+
+def info(name, p, secs, lay, queued):
+    """The lines about the song, and the bars in them as {number of the line: (what it shows, its length)}."""
+    w, rule = lay.text, theme.dim + "─" * lay.w + R
+    text = lambda what, colour, value: label(what) + colour + fit(value, max(8, w - LABEL)) + R
+    if not name:
+        hint = backend.problem() or f"start {'Spotify or Music' if MAC else 'Spotify'} and press play"
+        hint = [text("", theme.dim, line) for line in wrap(hint, max(8, w - LABEL))[:3]]
+        return [rule, text("Music", theme.dim, "Nothing playing"), *hint], {}
+    m, status, vol = p["Metadata"], p.get("PlaybackStatus", "Stopped"), p.get("Volume")
+    length, repeat = (m.get("mpris:length") or 0) / 1e6, LOOPS.get(p.get("LoopStatus"))
+    title = text("Track", theme.accent + B, clean(m.get("xesam:title")) or "Unknown")
+    artist = text("Artist", theme.second, clean(", ".join(m.get("xesam:artist") or [])) or "Unknown artist")
+    times = f"{mmss(secs)} / {mmss(length) if length else '--:--'}"
+    n = max(8, min(PILLS, w - LABEL - len(times) - 2))  # shrink in narrow panes
+    done = pills(round(n * secs / length) if length else 0, n, theme.accent)
+    at = f"{label('Time')}{done}  {theme.second}{times}{R}"
     if lay.head == 4:
-        lines = [div, track, by, at]
-    else:
-        notes = [svc.split(".")[3]] + [  # what doesn't fit is left out, last first
-            n
-            for n in (
-                "shuffle" if p.get("Shuffle") else "",
-                {"Track": "repeat song", "Playlist": "repeat all"}.get(loop, ""),
-                "%d queued" % queued if queued else "",
-            )
-            if n
-        ]
-        room = max(1, w - KEYW - 2 - len(status))
-        while len(notes) > 1 and len(" · " + " · ".join(notes)) > room:
-            notes.pop()
-        lines = [
-            div,
-            key("Status")
-            + icon
-            + " "
-            + status.lower()
-            + R
-            + fg(theme.dim)
-            + fit(" · " + " · ".join(notes), room)
-            + R,
-            track,
-            by,
-            key("Album") + fg(theme.dim) + fit(clean(m.get("xesam:album")), vw) + R,
-            at,
-        ]
-    bars = {lines.index(at): ("time", pills)}
+        return [rule, title, artist, at], {3: ("time", n)}
+    notes = name.split(".")[0], p.get("Shuffle") and "shuffle", repeat, queued and f"{queued} queued"
+    notes, room = [" · " + note for note in notes if note], max(1, w - LABEL - 2 - len(status))
+    while len(notes) > 1 and len("".join(notes)) > room:
+        notes.pop()  # the last ones matter least
+    playing = status == "Playing"
+    state = f"{theme.good if playing else theme.warn}{ICON[playing]} {status.lower()}{R}"
+    state = f"{label('Status')}{state}{theme.dim}{fit(''.join(notes), room)}{R}"
+    lines = [rule, state, title, artist, text("Album", theme.dim, clean(m.get("xesam:album"))), at]
+    bars = {5: ("time", n)}
     if lay.head >= 9:
-        lines.append(
-            key("Volume")
-            + (
-                blocks(round(pills * min(1, vol)), pills, theme.second)
-                + "  "
-                + fg(theme.second)
-                + "%d%%" % round(vol * 100)
-                if vol is not None
-                else fg(theme.dim) + "--"
-            )
-            + R
-        )
+        volume = theme.dim + "--"
         if vol is not None:
-            bars[6] = "volume", pills
-        lines.append(
-            key("Mode")
-            + on(p.get("Shuffle"), "z shuffle")
-            + "   "
-            + on(loop != "None", "r repeat" + {"Track": " song", "Playlist": " all"}.get(loop, ""))
-        )
-    keys = "󰒮 p   " + ("󰏤" if playing else "󰐊") + " space   󰒭 n" + ("   \\ " + design if design else "")
-    hints = ("y lyrics", ", . seek", "- = vol", "c colours")
-    if spectrum and not design:
-        hints = ("v spectrum",) + hints
-    for hint in hints:  # as many as fit
-        if len(keys) + 3 + len(hint) > lay.w:
+            volume = f"{pills(round(n * min(1, vol)), n, theme.second)}  {theme.second}{round(vol * 100)}%"
+            bars[6] = "volume", n
+        on = lambda yes, what: (theme.second if yes else theme.dim) + what + R
+        mode = on(p.get("Shuffle"), "z shuffle") + "   " + on(repeat, "r " + (repeat or "repeat"))
+        lines += [label("Volume") + volume + R, label("Mode") + mode]
+    return lines, bars
+
+
+def hints(playing, w, design, spectrum):  # the keys, as many as fit
+    out = f"󰒮 p   {ICON[not playing]} space   󰒭 n" + (f"   \\ {design}" if design else "")
+    for hint in ["v spectrum"] * (spectrum and not design) + ["y lyrics", ", . seek", "- = vol", "c colours"]:
+        if len(out) + 3 + len(hint) > w:
             break
-        keys += "   " + hint
-    return lines, fg(theme.dim) + fit(keys, lay.w) + R, bars
+        out += "   " + hint
+    return theme.dim + fit(out, w) + R
 
 
 # ---- screen ----
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def bare_width(s):
+    return width(ANSI.sub("", s))
 
 
 class Screen:
@@ -198,59 +135,31 @@ class Screen:
         self.last.clear()
         sys.stdout.write("\x1b[2J")  # goes out together with the next draw
 
+    def changed(self, row, col, text):
+        old, self.last[row, col] = self.last.get((row, col)), text
+        return text != old
+
     def draw(self, lines, lay, library):
-        buf = []
-        for i in range(lay.full if lay.side else lay.rows):
-            l = "  " + lines[i] if i < len(lines) and lines[i] else ""
-            if self.last.get(i) == l:
-                continue
-            self.last[i] = l  # beside the library, pad with spaces: erasing would go to the window's edge
-            end = "\x1b[K"
-            if lay.side:
-                room, used = lay.box[0] - 2, width(ANSI.sub("", l))
-                if used > room:  # never draw over the library
-                    l, used = clip(l, room) + R, room
-                end = " " * (room - used)
-            buf.append("\x1b[%d;1H%s%s" % (i + 1, l, end))
-        for i, l in enumerate(library or []):
-            if self.last.get(("list", i)) == l:
-                continue
-            self.last["list", i] = l
-            buf.append("\x1b[%d;%dH\x1b[K%s" % (lay.box[1] + i, lay.box[0], l))
-        if buf:
-            sys.stdout.write("".join(buf))
+        out = []
+        for n in range(lay.full if lay.side else lay.rows):
+            text = "  " + lines[n] if n < len(lines) and lines[n] else ""
+            if self.changed(n + 1, 1, text):  # beside the library, pad with spaces: erasing would wipe it too
+                end = " " * (lay.box[0] - 2 - bare_width(text)) if lay.side else "\x1b[K"
+                out.append(f"\x1b[{n + 1};1H{text}{end}")
+        for n, text in enumerate(library or []):
+            col, row = lay.box[0], lay.box[1] + n
+            if self.changed(row, col, text):
+                out.append(f"\x1b[{row};{col}H\x1b[K{text}")
+        sys.stdout.write("".join(out))
         sys.stdout.flush()
 
 
 # ---- keyboard and mouse ----
-KEYS = {
-    "\x1b[C": "right",
-    "\x1b[D": "left",
-    "\x1bOC": "right",
-    "\x1bOD": "left",
-    "\x1b[A": "up",
-    "\x1b[B": "down",
-    "\x1bOA": "up",
-    "\x1bOB": "down",
-    "\x1b[5~": "pgup",
-    "\x1b[6~": "pgdn",
-    "\x1b[H": "home",
-    "\x1b[F": "end",
-    "\x1bOH": "home",
-    "\x1bOF": "end",
-    "\x1b[1~": "home",
-    "\x1b[4~": "end",
-    "\x1bOM": "queue",
-    "\x1b[13;2u": "queue",
-    "\x1b[27;2;13~": "queue",  # shift+enter: Konsole, and others
-    "\x1b": "esc",
-    "\x1b[27u": "esc",
-    "\r": "enter",
-    "\n": "enter",
-    "\t": "tab",
-    "\x7f": "backspace",
-    "\b": "backspace",
-}
+KEYS = {"\r": "enter", "\n": "enter", "\t": "tab", "\x7f": "backspace", "\b": "backspace", "\x1b": "esc"}
+KEYS |= {"\x1b[27u": "esc", "\x1b[5~": "pgup", "\x1b[6~": "pgdn", "\x1b[1~": "home", "\x1b[4~": "end"}
+KEYS |= {"\x1bOM": "queue", "\x1b[13;2u": "queue", "\x1b[27;2;13~": "queue"}  # shift+enter
+for code, name in dict(A="up", B="down", C="right", D="left", H="home", F="end").items():
+    KEYS["\x1b[" + code] = KEYS["\x1bO" + code] = name
 TOKEN = re.compile(
     r"\x1b\[<(\d+);(\d+);(\d+)([Mm])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]|\x1bO.|[\s\S]"
 )
@@ -267,7 +176,7 @@ def unlocked(s):  # caps lock and num lock taken out of a protocol key
     if not m:
         return s
     mods = (int(m[2]) - 1) & ~(64 | 128)
-    return "\x1b[%s;%du" % (m[1], mods + 1) if mods else "\x1b[%su" % m[1]
+    return f"\x1b[{m[1]};{mods + 1}u" if mods else f"\x1b[{m[1]}u"
 
 
 def read_keys(fd):  # names, characters, or ('mouse', button, col, row)
@@ -300,71 +209,57 @@ TINTS = "cover", "background", "off"  # what c goes through: the cover's hue, th
 class App:
     TICK = 0.1  # seconds between looks when no spectrum frame arrives
     FADE, STEP = 0.5, 0.03  # colours follow a new cover over FADE seconds, a step every STEP
+    REST = 30  # after so many frames of silence the spectrum stands still: by then trails have faded out
 
     def __init__(self):
-        self.colours = colours()
-        self.player = Player()
-        self.clock = Clock()
-        self.screen = Screen()
-        self.spectrum = cava.available()
-        self.cover = Cover()
-        self.lyrics = Lyrics()
-        self.pane = Pane(self.player.play)
-        lib = self.pane.lib
-        self.player.same, self.player.playable, self.player.refused = (
-            lib.same,
-            lib.playable,
-            self.pane.refused,
-        )
-        self.player.songs, self.player.gone = self.pane.songs, lib.gone
-        self.design, self.view, self.show = saved_design(), saved_view(), True
-        saved = load_text("tint")  # "glow": what the background was called at first
-        self.tinting = {"off": "off", "background": "background", "glow": "background"}.get(saved, "cover")
+        self.lib = Library()
+        self.player = Player(self.lib)
+        self.pane = Pane(self.lib, self.player.play)
+        self.player.refused = self.pane.refused
+        self.clock, self.screen, self.cover, self.lyrics = Clock(), Screen(), Cover(), Lyrics()
+        self.spectrum, self.cava = cava.available(), None
+        self.design = load_text("design") if load_text("design") in DESIGNS else next(iter(DESIGNS))
+        self.view = "lyrics" if load_text("view") == "lyrics" else "wave"  # of the band under the song
+        self.tinting = load_text("tint") if load_text("tint") in TINTS else TINTS[0]
         self.wanted = self.fade = self.shown = None  # see follow_cover()
         self.fading = self.painted = False  # painted: the terminal's background is ours
+        self.show = True  # the library
+        self.bars = {}  # see info()
         self.dirty = True  # the layout must be worked out again
         self.quit = False
-        self.cava = None
-        self.bars = {}
 
     def listing(self):
         return self.show and is_spotify(self.player.cur[0])
 
-    def set_view(self, name):
-        self.view = name
-        save_text("view", name)
-        self.dirty = True
-
     def arrange(self):  # after a resize, or a change of what's shown
         self.dirty = False
         self.listed = self.listing()
-        self.band = self.view if self.view != "wave" else "wave" if self.spectrum else None
+        self.band = "lyrics" if self.view == "lyrics" else "wave" if self.spectrum else None
         self.lay = lay = Layout(self.band, self.listed)
         if not lay.box:
             self.pane.stop_typing()  # or what was typed would reach the player's keys: q, space, n…
         if self.cava:
             self.cava.stop()
             self.cava = None
-        d = DESIGNS[self.design]
-        n = d["n"](lay.chars, 2 * lay.half)
-        self.memo = {}
-        self.top = self.bot = [1] * n
-        self.still = 0
+        stereo = self.design == "stereo"
+        bars, top = (2 * lay.w, 4 * lay.half) if stereo else ((lay.w + 1) // 2, 2 * lay.half)
+        self.heights = [1] * bars, [1] * bars  # the last frame: the top channel, the bottom one
+        self.trail, self.frames, self.still = deque(maxlen=TRAIL), 0, 0
         if lay.half and self.band == "wave":
-            self.cava = cava.Cava(n, d["maxv"](lay.half), d["stereo"])
+            self.cava = cava.Cava(bars, top, stereo)
         self.cover.wiped()
         self.screen.wipe()
 
-    def frame(self):  # take a spectrum frame; False = nothing worth drawing
+    def frame(self):  # take a spectrum frame -> False if there is nothing worth drawing
         got = self.cava.read()
         if not got:
             return False
-        self.still = self.still + 1 if got == (self.top, self.bot) else 0
-        self.top, self.bot = got
-        feed = DESIGNS[self.design].get("feed")
-        if feed:
-            feed(self.memo, *got)
-        return self.still < 30  # silence: let trails fade out, then rest
+        self.still = self.still + 1 if got == self.heights else 0
+        self.heights = got
+        self.frames += 1
+        if self.frames % 3 == 0:
+            self.trail.appendleft(got[0])
+        return self.still < self.REST
 
     def on_mouse(self, button, x, y):
         box = self.lay.box
@@ -376,17 +271,16 @@ class App:
         elif self.band == "lyrics" and button in (64, 65):
             self.lyrics.move(-3 if button == 64 else 3)
         elif button == 0 and y - 1 in self.bars:
-            name, n = self.bars[y - 1]
-            at = x - 3 - KEYW
+            what, n = self.bars[y - 1]
+            at = x - 3 - LABEL
             if 0 <= at < n:
-                self.player.seek(at / n) if name == "time" else self.player.volume((at + 1) / n)
+                self.player.seek(at / n) if what == "time" else self.player.volume((at + 1) / n)
 
     def on_key(self, k):
-        pane, player, boxed = self.pane, self.player, self.lay.box
+        pane, boxed = self.pane, self.lay.box
         if k == "suspend":  # ctrl+z, from a terminal with the keyboard protocol
             os.kill(os.getpid(), signal.SIGTSTP)  # to suspend(), as from any other terminal
-            return
-        if not (boxed and pane.typing) and (k == "0" or (k in ("1", "2", "3", "4") and not self.show)):
+        elif not (boxed and pane.typing) and (k == "0" or (k in ("1", "2", "3", "4") and not self.show)):
             self.show = k != "0" or not self.show
             self.dirty = True
             if k != "0":
@@ -395,65 +289,48 @@ class App:
             pass
         elif k in ("q", "Q"):
             self.quit = True
-        elif k in ("\\", "|", "v") and self.spectrum:
-            if self.view == "wave" and k != "v":
-                self.design = (self.design + (-1 if k == "|" else 1)) % len(DESIGNS)
-                save_text("design", DESIGNS[self.design]["name"])
-            self.set_view("wave")
-        elif k == "y":
-            self.set_view("wave" if self.view == "lyrics" else "lyrics")  # again: back to the spectrum
+        elif k == "y" or (k in ("\\", "|", "v") and self.spectrum):
+            if k in ("\\", "|") and self.view == "wave":
+                names = list(DESIGNS)
+                self.design = names[(names.index(self.design) + (-1 if k == "|" else 1)) % len(names)]
+                save_text("design", self.design)
+            self.view = "lyrics" if k == "y" and self.view == "wave" else "wave"  # y again: back
+            save_text("view", self.view)
+            self.dirty = True
         elif k == "c":  # the background only where the terminal said what it was, so it can be put back
             modes = [t for t in TINTS if t != "background" or theme.from_terminal]
             now = self.tinting if self.tinting in modes else "cover"  # what it shows where it can't
             self.tinting = modes[(modes.index(now) + 1) % len(modes)]
             save_text("tint", self.tinting)
         elif k in (",", ".", "<", ">", "+", "=", "-", "z", "r"):
-            player.adjust(k)
-        elif k == "n" and pane.queue.skip():
-            pass
-        elif k in (" ", "n", "p"):
-            player.control({" ": "PlayPause", "n": "Next", "p": "Previous"}[k])
-
-    def draw_band(self, p, m, secs):
-        lay, n = self.lay, 2 * self.lay.half
-        if self.band == "wave":
-            return DESIGNS[self.design]["draw"](self.top, self.bot, lay.half, lay.chars, self.memo)
-        self.lyrics.track(
-            m.get("xesam:title") or "",
-            ", ".join((m.get("xesam:artist") or [])[:1]),
-            m.get("xesam:album") or "",
-            (m.get("mpris:length") or 0) / 1e6,
-        )
-        return self.lyrics.draw(lay.chars, n, self.colours, secs)
+            self.player.adjust(k)
+        elif k in (" ", "n", "p") and not (k == "n" and pane.queue.skip()):
+            self.player.do({" ": "PlayPause", "n": "Next", "p": "Previous"}[k])
 
     def follow_cover(self, url):  # the theme, tinted by the playing song's cover, fading to each new one
         mode = "cover" if self.tinting == "background" and not theme.from_terminal else self.tinting
-        key = (url if mode != "off" else None, mode, id(theme.base))
-        if key != self.wanted:
-            known, found = self.cover.tint(key[0]) if key[0] else (True, [])
-            if known:  # else keep the colours of the last cover while this one loads
-                want = (tint_background if mode == "background" else tint)(theme.base, found)
-                self.wanted = key
-                self.fade = (self.shown or theme.base, want, time.monotonic())
+        wanted = url if mode != "off" else None, mode
+        found = self.cover.colours(wanted[0]) if wanted != self.wanted else None
+        if found is not None:  # else the colours stay, also while a cover loads
+            new = (tint_background if mode == "background" else tint)(theme.base, found)
+            self.wanted, self.fade = wanted, (self.shown or theme.base, new, time.monotonic())
         if not self.fade:
             return
-        start, end, at = self.fade
-        u = (time.monotonic() - at) / self.FADE
-        self.fading = u < 1
-        shown = blend(start, end, u)
-        if shown != self.shown:
-            self.shown = shown
-            theme.show(shown)
-            self.colours = colours()
-            for k in ("cg", "cgr", "tc"):  # the spectrum's colours, kept by its designs
-                self.memo.pop(k, None)
-            self.pane.cache.clear()
-            # the terminal's own background, for the whole window, translucent or not
-            if shown["bg"] != theme.base["bg"]:
-                sys.stdout.write((KONSOLE_BG if os.environ.get("KONSOLE_VERSION") else SET_BG) % shown["bg"])
-                self.painted = True
-            elif self.painted:
-                self.unpaint()
+        old, new, since = self.fade
+        part = (time.monotonic() - since) / self.FADE
+        self.fading = part < 1
+        shown = blend(old, new, part)
+        if shown == self.shown:
+            return
+        self.shown = shown
+        theme.show(shown)
+        self.pane.dirty = True
+        # the terminal's own background, for the whole window, translucent or not
+        if shown["bg"] != theme.base["bg"]:
+            sys.stdout.write((KONSOLE_BG if os.environ.get("KONSOLE_VERSION") else SET_BG) % shown["bg"])
+            self.painted = True
+        else:
+            self.unpaint()
 
     def unpaint(self):  # the terminal's background as it was
         if self.painted:
@@ -461,54 +338,43 @@ class App:
             sys.stdout.write(KONSOLE_BG % theme.base["bg"] if konsole else RESET_BG)
             self.painted = False
 
+    def draw_band(self, m, secs, length):
+        half, w = self.lay.half, self.lay.w
+        if self.band == "wave":
+            return DESIGNS[self.design](*self.heights, half, w, self.trail)
+        artist = (m.get("xesam:artist") or [""])[0]
+        self.lyrics.track(m.get("xesam:title") or "", artist, m.get("xesam:album") or "", round(length))
+        return self.lyrics.draw(w, 2 * half, secs)
+
     def draw(self):
-        lay = self.lay
-        svc, p = self.player.snapshot()
-        m = p["Metadata"] if svc else {}
-        self.follow_cover(m.get("mpris:artUrl") if svc else None)
-        secs = 0
-        if svc:
+        lay, (name, p) = self.lay, self.player.snapshot()
+        m, playing = (p["Metadata"], p.get("PlaybackStatus") == "Playing") if name else ({}, False)
+        length, art, secs = (m.get("mpris:length") or 0) / 1e6, m.get("mpris:artUrl"), 0
+        self.follow_cover(art)
+        if name:
             secs = self.clock.read(p, m.get("mpris:trackid") or m.get("xesam:title"))
-            length = (m.get("mpris:length") or 0) / 1e6
-            if length:
-                secs = min(secs, length)
-            if is_spotify(svc):
-                self.pane.queue.tick(
-                    playing_id(p),
-                    length - secs if length else 1e9,
-                    bool(p.get("Shuffle")),
-                    p.get("LoopStatus"),
-                    p.get("PlaybackStatus") == "Playing",
-                )
-        head, keys, self.bars = info(
-            svc,
-            p,
-            secs,
-            lay,
-            DESIGNS[self.design]["name"] if self.band == "wave" else None,
-            len(self.pane.queue.items),
-            self.spectrum,
-        )
-        lines = (head + [""] * lay.head)[: lay.head]
+            secs = min(secs, length or secs)
+        if is_spotify(name):
+            left = length - secs if length else 1e9
+            self.pane.queue.tick(playing_id(p), left, bool(p.get("Shuffle")), p.get("LoopStatus"), playing)
+        lines, self.bars = info(name, p, secs, lay, len(self.pane.queue.items))
+        lines = (lines + [""] * lay.head)[: lay.head]
         if lay.art and not self.cover.sharp:  # terminals without pictures: coloured blocks beside the text
-            art = self.cover.blocks(m.get("mpris:artUrl"), lay.art, lay.head - 1)
-            lines = lines[:1] + [
-                l + " " * (lay.text + 2 - width(ANSI.sub("", l))) + a for l, a in zip(lines[1:], art)
-            ]
-        if lay.half:
-            rule = fg(theme.dim) + "─" * lay.chars + R
-            lines += [rule, *self.draw_band(p, m, secs), rule]
-        else:
-            lines.append(fg(theme.dim) + "─" * lay.w + R)
+            blocks = self.cover.blocks(art, lay.art, lay.head - 1)
+            gaps = (" " * (lay.text + 2 - bare_width(text)) for text in lines[1:])
+            lines[1:] = map("".join, zip(lines[1:], gaps, blocks))
+        rule = theme.dim + "─" * lay.w + R
+        lines += [rule, *self.draw_band(m, secs, length), rule] if lay.half else [rule]
         library = None
-        if lay.box and svc:
-            self.pane.track(playing_id(p), clean(m.get("xesam:title")))
-            library = self.pane.draw(
-                lay.box[2], lay.box[3], self.colours, p.get("PlaybackStatus") == "Playing", lay.box[0]
-            )
-        self.screen.draw(lines + ["", keys], lay, library)
+        if lay.box and name:
+            artist = clean((m.get("xesam:artist") or [""])[0])
+            self.pane.track(playing_id(p), clean(m.get("xesam:title")), artist)
+            library = self.pane.draw(lay.box[2], lay.box[3], playing, lay.box[0])
+        design = self.design if self.band == "wave" else None
+        keys = hints(playing, lay.w, design, self.spectrum) if name else ""
+        self.screen.draw([*lines, "", keys], lay, library)
         if lay.art and self.cover.sharp:
-            self.cover.sync(m.get("mpris:artUrl"), 3 + lay.text + 2, 2, lay.art, lay.head - 1)
+            self.cover.sync(art, lay.text + 5, 2, lay.art, lay.head - 1)
 
     def loop(self, fd):
         drawn = 0.0
@@ -535,8 +401,8 @@ class App:
                 drawn = now
 
     def run(self):
-        fd = self.fd = sys.stdin.fileno()
-        self.old = termios.tcgetattr(fd)
+        self.fd = sys.stdin.fileno()
+        self.old = termios.tcgetattr(self.fd)
 
         def resized(*_):
             self.dirty = True
@@ -551,10 +417,9 @@ class App:
         self.player.start()
         sys.stdout.write(SCREEN_ON)
         try:
-            tty.setcbreak(fd)
-            detect(fd)
-            self.colours = colours()
-            self.loop(fd)
+            tty.setcbreak(self.fd)
+            detect(self.fd)
+            self.loop(self.fd)
         except KeyboardInterrupt:
             pass
         finally:
@@ -587,34 +452,22 @@ class App:
         self.shown = None  # and send the colours again, the background among them
 
 
+# ---- the command line ----
 def once(what):  # one line for fastfetch: 'track' or 'bar'. Empty if nothing is playing.
-    svc, p = pick()
-    if not svc or p.get("PlaybackStatus") == "Stopped":
+    name, p = pick()
+    if not name or p.get("PlaybackStatus") == "Stopped":
         return ""
     m = p["Metadata"]
     if what == "track":
-        icon = fg(theme.good) + "󰐊" if p.get("PlaybackStatus") == "Playing" else fg(theme.warn) + "󰏤"
+        icon = theme.good + ICON[True] if p.get("PlaybackStatus") == "Playing" else theme.warn + ICON[False]
+        title = f"{icon} {theme.accent}{B}{fit(clean(m.get('xesam:title')) or 'Unknown', 34)}{R}"
         artist = clean(", ".join(m.get("xesam:artist") or []))
-        return (
-            icon
-            + " "
-            + fg(theme.accent)
-            + B
-            + fit(clean(m.get("xesam:title")) or "Unknown", 34)
-            + R
-            + (fg(theme.dim) + " · " + fg(theme.second) + fit(artist, 26) + R if artist else "")
-        )
-    length = (m.get("mpris:length") or 0) / 1e6
-    secs = (p.get("Position") or 0) / 1e6
-    if length:
-        secs = min(secs, length)
-    return (
-        blocks(round(PILLS * secs / length) if length else 0, PILLS, theme.accent)
-        + "  "
-        + fg(theme.second)
-        + (mmss(secs) + " / " + mmss(length) if length else "")
-        + R
-    )
+        return title + (f"{theme.dim} · {theme.second}{fit(artist, 26)}{R}" if artist else "")
+    length, secs = (m.get("mpris:length") or 0) / 1e6, (p.get("Position") or 0) / 1e6
+    secs = min(secs, length or secs)
+    times = f"{mmss(secs)} / {mmss(length)}" if length else ""
+    done = pills(round(PILLS * secs / length) if length else 0, PILLS, theme.accent)
+    return f"{done}  {theme.second}{times}{R}"
 
 
 def version():  # with the commit it was installed from, which install.sh notes in build.txt
@@ -623,7 +476,7 @@ def version():  # with the commit it was installed from, which install.sh notes 
             build = f.read().strip()
     except OSError:
         build = ""
-    return __version__ + (" (%s)" % build if build else "")
+    return __version__ + (f" ({build})" if build else "")
 
 
 USAGE = """usage: nowplaying [option]
@@ -636,46 +489,39 @@ USAGE = """usage: nowplaying [option]
 
 
 def check():
-    from . import spotify_db
-
-    path = spotify_db.database()
     # not the path itself: it has the account's number in it, and this output ends up in bug reports
-    db = path and next(
-        (
-            n
-            for part, n in (("/.var/", "Flatpak"), ("/snap/", "Snap"), ("/Library/", "macOS app"))
-            if part in path
-        ),
-        "found",
-    )
-    svc = pick()[0]
-    rows = (
+    kinds = {"/.var/": "Flatpak", "/snap/": "Snap", "/Library/": "macOS app"}
+    path = database()
+    library = path and next((kind for part, kind in kinds.items() if part in path), "found")
+    player = (pick()[0] or "").split(".")[0]
+    rows = [
         ("nowplaying", version(), ""),
         backend.found(),
-        *(() if MAC else (("cava", cava.available(), cava.HINT),)),  # no spectrum on macOS
+        ("cava", cava.available() and "found", cava.HINT),
         ("covers", reader(), "pip install Pillow, or your package manager's python3-pillow"),
         ("cover pictures", "sharp" if Cover().sharp else "coloured blocks", ""),
-        ("Spotify library", db, "install the Spotify app, log in and play something once"),
-        ("player", svc and svc.split(".")[3], problem() or "nothing is running right now"),
-    )
-    for name, found, hint in rows:
-        print("%s %-16s %s" % ("ok" if found else "--", name, found or "not found: " + hint))
+        ("Spotify library", library, "install the Spotify app, log in and play something once"),
+        ("player", player, backend.problem() or "nothing is running right now"),
+    ]
+    for what, found, hint in rows:
+        if what != "cava" or not MAC:  # there is no spectrum on macOS
+            print(f"{'ok' if found else '--'} {what:<16} {found or 'not found: ' + hint}")
 
 
-def main(args=None):
-    args = sys.argv[1:] if args is None else args
-    if (not args or args[0] == "--line") and not backend.found()[1]:
-        name, _, hint = backend.found()
-        sys.exit("nowplaying needs %s to talk to your music player: %s" % (name, hint))
+def main():
+    args = sys.argv[1:]
+    needs, there, hint = backend.found()
+    if (not args or args[0] == "--line") and not there:
+        sys.exit(f"nowplaying needs {needs} to talk to your music player: {hint}")
     if not args:
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             sys.exit("nowplaying: needs a terminal")
         App().run()
     elif args[0] == "--line" and args[1:] in (["track"], ["bar"]):
         recall()
-        out = once(args[1])
-        if out:
-            print(out)
+        text = once(args[1])
+        if text:
+            print(text)
     elif args == ["--check"]:
         check()
     elif args == ["--version"]:

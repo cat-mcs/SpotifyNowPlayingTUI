@@ -1,299 +1,192 @@
-"""Your library and every other song the Spotify app has stored, as saved by spotify_db.py; and the search over it."""
+"""Your library and every other song the Spotify app knows, as spotify_db.py saved them, and the search."""
 
+import contextlib
 import difflib
-import gc
 import json
 import os
+import pathlib
+import sqlite3
 import subprocess
 import sys
-import threading
 import time
 from collections import Counter
 
-from .common import cache_path, debug, fold, norm
+from .common import background, bare, debug, fold
+from .spotify_db import LIBRARY
 
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))  # the folder the package is in
+SONG = "SELECT id, name, artist, ms, album, copy FROM tracks"  # what song() takes
+# how much of an artist there is here, your own songs before all others
+WEIGHT = """(SELECT count(*) + 5 * total(id IN mine) FROM tracks
+            WHERE artist_id = artists.id AND copy != 'none')"""
+
+# How well the text of a song, ' title | artists / album ', or of an album, ' title | artists ', fits what was
+# typed: the first pattern that does counts.
+SONGS = ("*| {} *", 100), (" {} |*", 98), ("*| {}*", 85), ("*|* {}*/*", 80), (" {}*", 75)
+ALBUMS = (" {} |*", 100), (" {}*", 80), ("*| {}*", 70)
+
+
+def song(id_, name, artist="", ms=0, album="", copy=""):  # copy: see spotify_db.track()
+    return dict(kind="song", id=id_, name=name, artist=artist, ms=ms, album=album, copy=copy)
+
+
+def section(label, rows):
+    return [dict(kind="head", name=label), *rows] if rows else []
+
+
+def rank(patterns, q, rest):
+    cases = [f"WHEN text GLOB '{pattern.format(q)}' THEN {points}" for pattern, points in patterns]
+    return f"CASE {' '.join(cases)} ELSE {rest} END"
+
+
+def unique(rows):  # the same song is often known under several ids
+    found = {}
+    for row in rows:
+        found.setdefault((fold(row["name"]) or row["name"], row.get("artist", "").split(",")[0]), row)
+    return list(found.values())
+
+
+@contextlib.contextmanager
+def connect():
+    address = pathlib.Path(LIBRARY).absolute().as_uri() + "?mode=ro"
+    with contextlib.closing(sqlite3.connect(address, uri=True)) as db:
+        db.execute("PRAGMA mmap_size = 268435456")  # a search reads most of the file: quicker without copying
+        yield db
 
 
 class Local:
-    """Shows the last saved copy at once, then a fresh one; looks for changes now and then."""
+    """Shows what was saved last time at once, then has it brought up to date, and again now and then."""
 
-    def __init__(self):
-        self.rows = []  # the sidebar: playlists and folders
-        self.saved = {}  # the albums tab: uri -> dict(name, artist, type, ids) of the albums you saved, newest first
-        self.lists = {}  # playlist or saved album uri -> (name, track ids)
-        self.names = {}  # track id -> [title, artists, ms]
-        self.albums = {}  # track id -> album id
-        self.isrc = {}  # recording code -> track ids
-        self.by_name = {}  # (title, artist) -> track ids
-        self.gone = set()  # tracks that can't be played here
-        self.copies = {}  # track id -> the copy Spotify plays instead
-        self.mine = set()  # tracks in your playlists and saved albums
-        self.artists, self.releases, self.index = {}, {}, []  # for the search, see take_tracks()
-        self.version = 0
+    def __init__(self, changed):
+        self.changed = changed  # called when there may be something new to show
+        self.rows = []  # the playlists tab: playlists and folders
+        self.saved = {}  # the albums tab: address -> album
+        self.lists = {}  # address -> (name, ids of its songs), for both
+        self.songs = {}  # id -> song(), or None if the app doesn't know it: your own, and those asked for
+        self.words = None  # see spell()
         self.state = "reading"
-        self.read = -1e9
-        self.busy = False
-        self.taken = self.tag = None
-        self.named = False  # the first look at the saved copy is over: its titles are in, if there was one
-        self.words = None
+        self.taken = None  # when what is shown here was saved
+        self.busy, self.looked = False, -1e9
         self.refresh()
 
-    def refresh(self, every=10):  # at most every so many seconds
-        if self.busy or time.monotonic() - self.read < every:
-            return
-        self.busy = True
-        threading.Thread(target=self.work, daemon=True).start()
+    def refresh(self, every=10):  # at most once in so many seconds
+        if not self.busy and time.monotonic() - self.looked >= every:
+            self.busy = True
+            background(self.work)
 
     def work(self):
-        was = self.state
         try:
-            if not self.version:
-                self.take()
-            self.named = True
-            done = subprocess.run(
-                [sys.executable, "-m", "nowplaying.spotify_db"],
-                cwd=ROOT,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                timeout=120,
-            )
-            if done.returncode:
-                debug("reading the Spotify database: " + done.stderr.decode(errors="replace").strip())
             self.take()
-        except Exception:
-            debug("the library")
+            command, no = [sys.executable, "-m", "nowplaying.spotify_db"], subprocess.DEVNULL
+            done = subprocess.run(command, cwd=ROOT, stdin=no, capture_output=True, timeout=600)
+            if done.returncode:
+                debug("reading the Spotify database: " + done.stderr.decode(errors="replace"))
+            self.take()
         finally:
-            self.state = "ready" if self.version else "missing"
-            self.read = time.monotonic()
-            self.busy = False
-            if self.state != was:
-                self.version += 1
+            self.state = "ready" if self.taken else "missing"
+            self.busy, self.looked = False, time.monotonic()
+            self.changed()
 
-    def take(self):  # read in small pieces, so the picture never stutters
-        collecting = gc.isenabled()
-        gc.disable()  # a million new objects and not one cycle among them: no use looking for any
-        try:
-            self.take_now()
-        finally:
-            if collecting:
-                gc.enable()
-
-    def take_now(self):
-        try:
-            stamp = os.stat(cache_path("library.jsonl")).st_mtime_ns
-            if stamp == self.taken:
-                return
-            with open(cache_path("library.jsonl")) as f:
-                head = json.loads(f.readline())
-                rows, saved = head["rows"], {a["uri"]: a for a in head.get("albums", ())}
-                mine = {i for row in rows + list(saved.values()) for i in row.get("ids", ())}
-                # the playlists and albums at once, a big library's titles and search a few seconds later
-                self.lists = {r["uri"]: (r["name"], r["ids"]) for r in rows if r["kind"] == "playlist"}
-                self.lists.update((u, (a["name"], a["ids"])) for u, a in saved.items() if a["ids"])
-                self.rows, self.saved, self.mine = rows, saved, mine
-                self.version += 1
-                tracks = {}
-                if head["tag"] != self.tag:
-                    for line in f:
-                        tracks.update(json.loads(line))
-                        time.sleep(0.001)
-        except (OSError, ValueError, KeyError):
+    def take(self):
+        stamp = os.path.exists(LIBRARY) and os.stat(LIBRARY).st_mtime_ns
+        got = stamp != self.taken and next(self.query("SELECT rows, albums FROM sidebar"), None)
+        if not got:
             return
-        if tracks:
-            self.names.update((i, t[:3]) for i, t in tracks.items())  # the titles, then the search
-            self.version += 1
-            self.take_tracks(tracks, mine)
-        self.taken, self.tag = stamp, head["tag"]
-        self.version += 1
+        rows, albums = map(json.loads, got)
+        lists = {row["uri"]: (row["name"], row["ids"]) for row in rows + albums if "ids" in row}
+        self.songs = self.look_up({i for _, ids in lists.values() for i in ids}.union(self.songs))
+        self.lists, self.rows, self.saved = lists, rows, {album["uri"]: album for album in albums}
+        self.taken, self.words = stamp, None
+        self.changed()
 
-    def take_tracks(self, tracks, mine):  # t: see spotify_db.track()
-        names, albums, isrc, by_name, gone, copies, index = {}, {}, {}, {}, set(), {}, []
-        artists, releases, votes = {}, {}, {}
-        folded, normed = {}, {}  # artists come back track after track: each name worked out once
+    def query(self, sql, *args):
+        with contextlib.suppress(sqlite3.Error), connect() as db:  # it may not be there yet, or be replaced
+            yield from db.execute(sql, args)
 
-        def folding(name):
-            f = folded.get(name)
-            if f is None:
-                f = folded[name] = fold(name)
-            return f
+    def look_up(self, ids):
+        found = dict.fromkeys(ids)
+        with contextlib.suppress(sqlite3.Error), connect() as db:
+            for id_ in found:
+                got = db.execute(SONG + " WHERE id = ?", (id_,)).fetchone()
+                found[id_] = got and song(*got)
+        return found
 
-        def vote(name, id_, n):
-            key = folding(name) or name
-            c = votes.get(key)
-            if c is None:
-                c = votes[key] = Counter()
-            c[id_, name] += n
+    def load(self, ids):  # have these in self.songs. It takes a moment, so not from the thread that draws
+        self.songs.update(self.look_up([i for i in ids if i not in self.songs]))
 
-        for n, (i, t) in enumerate(tracks.items()):
-            if n % 500 == 0:
-                time.sleep(0.001)
-            title, who, ms, album, album_name, code, first, first_id, copy, heat, text, others = t
-            names[i] = t[:3]
-            if album:
-                albums[i] = album
-            if copy == "none":
-                gone.add(i)
-                continue  # never offered by the search
-            if copy:
-                copies[i] = copy
-            if code:
-                isrc.setdefault(code, []).append(i)
-            nf = normed.get(first)
-            if nf is None:
-                nf = normed[first] = norm(first)
-            by_name.setdefault((norm(title), nf), []).append(i)
-            index.append((text, heat, i))
-            if first_id:
-                vote(first, first_id, 1 + 5 * (i in mine))
-            for name, id_ in others.items():
-                vote(name, id_, 0.1)
-            if album:
-                r = releases.get(album)
-                if not r:
-                    r = releases[album] = dict(
-                        id=album,
-                        name=album_name,
-                        artist=first,
-                        by={first_id},
-                        n=0,
-                        mine=0,
-                        heat=0,
-                        text=" %s | %s " % (text.split("|")[2].strip(), folding(first)),
-                    )
-                r["n"] += 1
-                r["mine"] += i in mine
-                r["heat"] = max(r["heat"], heat)
-                r["by"].add(first_id)
-                if len(r["by"]) > 2:
-                    r["artist"] = "various artists"
-        for key, c in votes.items():
-            (id_, name), n = c.most_common(1)[0]
-            artists[key] = dict(id=id_, name=name, weight=sum(c.values()))
-        self.names.update(names)
-        self.albums, self.isrc, self.by_name, self.gone, self.copies = albums, isrc, by_name, gone, copies
-        self.artists, self.releases, self.index, self.words = artists, releases, index, None
+    def links(self, id_):  # of a song: the ids of its album and artist
+        return next(self.query("SELECT album, artist_id FROM tracks WHERE id = ?", id_), None)
+
+    # ---- for the search on Spotify ----
+    def artist_id(self, name):
+        sql = f"SELECT id FROM artists WHERE text = ? ORDER BY {WEIGHT} DESC"
+        return next((id_ for (id_,) in self.query(sql, f" {fold(name) or name} ")), None)
+
+    def albums_by(self, artist_id):  # -> (id, name) of each
+        plays = "EXISTS (SELECT * FROM tracks WHERE album = albums.id AND copy != 'none')"
+        return self.query(f"SELECT id, name FROM albums WHERE artist_id = ? AND {plays}", artist_id)
+
+    def same_songs(self, isrc, name, artist):  # -> songs, the very same recording first
+        sql = f"""{SONG} WHERE copy != 'none' AND (isrc = ? OR (text GLOB ? OR text GLOB ?) AND
+                  artist_id IN (SELECT id FROM artists WHERE text = ?)) ORDER BY isrc = ? DESC, heat DESC"""
+        names = (f" {fold(n)} |*" for n in (name, bare(name)))
+        return [song(*row) for row in self.query(sql, isrc or None, *names, f" {fold(artist)} ", isrc)]
 
     # ---- search ----
-    def search(self, q):  # -> dict(artists, albums, lists, songs = ids, fixed = corrected spelling or '')
-        out = self.find(fold(q))
-        out["fixed"] = ""
-        if not any(out[k] for k in ("artists", "albums", "lists", "songs")):
-            better = self.spell(fold(q))
-            if better != fold(q):
-                out = self.find(better)
-                out["fixed"] = better
-        return out
+    def search(self, q):  # -> what find() gives, and the spelling if that had to be corrected
+        q = fold(q)
+        found = self.find(q)
+        if q and not any(found.values()):
+            better = self.spell(q)
+            if better != q:
+                return self.find(better), better
+        return found, ""
 
-    def find(self, q):
-        words = [" " + w for w in q.split()]
-        phrase = " " + q
-        whole = phrase + " "
+    def find(self, q):  # q is from fold(): letters, digits and spaces, so it is safe to put into SQL
+        words, tight = q.split(), q.replace(" ", "")
         if not words:
-            return dict(artists=[], albums=[], lists=[], songs=[])
-
-        def hit(text):
-            return all(w in text for w in words)  # every word typed starts a word of the text
-
-        songs = []
-        mine = self.mine
-        for text, heat, i in self.index:
-            for w in words:
-                if w not in text:
-                    break
-            else:
-                title, who, _ = text.split("|")
-                score = (
-                    100
-                    if who.startswith(whole)
-                    else 98
-                    if title == whole
-                    else 85
-                    if who.startswith(phrase)
-                    else 80
-                    if phrase in who
-                    else 75
-                    if title.startswith(phrase)
-                    else 70
-                    if hit(title + who)
-                    else 40
-                )
-                songs.append((-score - (20 if i in mine else 0) - heat * 0.3, i))
-        if not songs and len(q) > 3:  # 'jayz', 'beachhouse': without the spaces
-            tight = q.replace(" ", "")
-            for text, heat, i in self.index:
-                t = text.replace(" ", "")
-                if tight in t and any(tight in part for part in t.split("|")[:2]):
-                    songs.append((-heat - 100 * (i in mine), i))
-        songs.sort()
-        seen, ids = set(), []
-        for _, i in songs:  # the same song is often known under several ids
-            t = self.names[i]
-            key = fold(t[0]) or t[0], t[1].split(",")[0]
-            if key not in seen:
-                seen.add(key)
-                ids.append(i)
-                if len(ids) == 300:
-                    break
-        tight = q.replace(" ", "")
-        people = []
-        for k, a in self.artists.items():
-            t, every = " " + k, True
-            for w in words:
-                if w not in t:
-                    every = False
-                    break
-            if every or (len(tight) > 3 and k.replace(" ", "") == tight):
-                score = (k == q or k.replace(" ", "") == tight) * 10**6 + k.startswith(q) * 1000 + a["weight"]
-                people.append((score, a["name"], a))
-        people.sort(key=lambda p: -p[0])
-        exact = people and people[0][0] >= 10**6
-        discs = []
-        for r in self.releases.values():
-            t = r["text"]
-            for w in words:
-                if w not in t:
-                    break
-            else:
-                name, who = t.split("|")
-                score = (
-                    100
-                    if name == whole
-                    else 80
-                    if name.startswith(phrase)
-                    else 70
-                    if who.startswith(phrase)
-                    else 50
-                )
-                discs.append(
-                    (-score - (15 if r["mine"] else 0) - r["heat"] * 0.3 - min(r["n"], 10), r["id"], r)
-                )
-        discs.sort(key=lambda d: d[:2])
-        seen, albums = set(), []
-        for *_, r in discs:
-            if (key := (fold(r["name"]), r["artist"])) not in seen:
-                seen.add(key)
-                albums.append(r)
-            if len(albums) == 6:
-                break
-        lists = [row for row in self.rows if row["kind"] == "playlist" and hit(" " + fold(row["name"]))]
+            return {}
+        every = " AND ".join(f"instr(text, ' {word}')" for word in words)  # each starts a word of the text
+        exact = f"text = ' {q} '" + f" OR replace(text, ' ', '') = '{tight}'" * (len(tight) > 3)
+        artists = self.query(f"""
+            SELECT id, name, ({exact}) AS exact FROM artists WHERE exact OR {every}
+            ORDER BY exact DESC, 1000 * (text GLOB ' {q}*') + {WEIGHT} DESC LIMIT 20""")
+        artists = [dict(kind="artist", id=i, name=name, exact=exact) for i, name, exact in artists]
+        albums = self.query(f"""
+            SELECT id, name, artist, {rank(ALBUMS, q, 50)} +
+            (SELECT 15 * max(id IN mine) + 0.3 * max(heat) + min(count(*), 10) FROM tracks
+             WHERE album = albums.id AND copy != 'none') AS score
+            FROM albums WHERE {every} ORDER BY score DESC, id LIMIT 30""")
+        albums = [dict(kind="album", id=i, name=name, artist=who) for i, name, who, score in albums if score]
+        playlists = [r for r in self.rows if r["kind"] == "playlist"]
+        playlists = [r for r in playlists if all(f" {word}" in " " + fold(r["name"]) for word in words)]
         return dict(
-            artists=[a for *_, a in people[: 1 if exact else 4]], albums=albums, lists=lists[:5], songs=ids
+            artists=unique(artists)[: 1 if artists and artists[0]["exact"] else 4],
+            albums=unique(albums)[:6],
+            playlists=playlists[:5],
+            songs=unique(self.find_songs(q, words, every, tight))[:300],
         )
 
-    def spell(self, q):  # nearest words that do occur
-        if self.words is None:
-            self.words = Counter(w for text, *_ in self.index for w in text.split() if len(w) > 3)
+    def find_songs(self, q, words, every, tight):
+        named = " AND ".join(f"text GLOB '* {word}*/*'" for word in words)  # not only by the album's title
+        score = rank(SONGS, q, f"CASE WHEN {named} THEN 70 ELSE 40 END")
+        sql = SONG + " WHERE copy != 'none' AND {} ORDER BY {} DESC, id LIMIT 1000"
+        rows = [*self.query(sql.format(every, score + " + 20 * (id IN mine) + 0.3 * heat"))]
+        if not rows and len(tight) > 3:  # 'jayz', 'beachhouse': without the spaces
+            close = f"replace(text, ' ', '') GLOB '*{tight}*/*'"
+            rows = self.query(sql.format(close, "100 * (id IN mine) + heat"))
+        return [song(*row) for row in rows]
+
+    def spell(self, q):  # the nearest words that do occur
+        if not self.words:
+            texts = self.query("SELECT text FROM tracks WHERE copy != 'none'")
+            self.words = Counter(word for (text,) in texts for word in text.split() if len(word) > 3)
         out = []
-        for w in q.split():
-            if len(w) > 3 and w not in self.words:
-                near = [v for v in self.words if v[0] == w[0] and abs(len(v) - len(w)) < 3]
-                got = difflib.get_close_matches(w, near, 4, 0.78)
-                if got:
-                    w = max(
-                        got,
-                        key=lambda g: (round(difflib.SequenceMatcher(None, w, g).ratio(), 1), self.words[g]),
-                    )
-            out.append(w)
+        for word in q.split():
+            if len(word) > 3 and word not in self.words:
+                like = [w for w in self.words if w[0] == word[0] and abs(len(w) - len(word)) < 3]
+                near = lambda w: round(difflib.SequenceMatcher(None, word, w).ratio(), 1)
+                close = difflib.get_close_matches(word, like, 4, 0.78)
+                word = max(close, key=lambda w: (near(w), self.words[w]), default=word)
+            out.append(word)
         return " ".join(out)

@@ -1,11 +1,9 @@
-"""The music player on macOS: Spotify and Music, over Apple events (osascript, in its JavaScript flavour).
-
-The rest of nowplaying speaks MPRIS, as on Linux; call() takes the same questions and answers them in the same
-shape, so the code that picks songs and keeps the queue is one and the same on both systems.
+"""The music player on macOS: Spotify and Music, over Apple events. It answers in the terms of MPRIS, as
+dbus.py does.
 
 Starting osascript takes a fifth of a second, so one copy stays running and answers a line at a time (about a
-millisecond each). Only players that are already open are asked anything: nowplaying never starts one.
-The first question makes macOS ask whether the terminal may control the player.
+millisecond each). Only players that are already open are asked anything: nowplaying never starts one. The
+first question makes macOS ask whether the terminal may control the player.
 """
 
 import json
@@ -15,9 +13,7 @@ import subprocess
 import threading
 import time
 
-PREFIX = "org.mpris.MediaPlayer2."  # the names Linux would use, so the rest needn't care
 BUNDLES = {"spotify": "com.spotify.client", "music": "com.apple.Music"}
-NAMES = {"spotify": "Spotify", "music": "Music"}
 DENIED = -1743  # the user said no, or has not answered yet
 
 SCRIPT = r"""
@@ -30,6 +26,7 @@ const running = (k) =>
   Number($.NSRunningApplication.runningApplicationsWithBundleIdentifier(IDS[k]).count) > 0;
 const STATE = {playing: 'Playing', paused: 'Paused', stopped: 'Stopped'};
 const LOOPS = {off: 'None', one: 'Track', all: 'Playlist'};
+const fail = (text, number) => { throw Object.assign(new Error(text), {errorNumber: number}); };
 const may = (f, d) => { try { const v = f(); return v === null || v === undefined ? d : v; } catch (e) { return d; } };
 
 function spotify(a) {
@@ -120,26 +117,25 @@ function send(uri, context) {  // Spotify's 'play track', by hand, for the error
   if (context) ev.setParamDescriptorForKeyword($.NSAppleEventDescriptor.descriptorWithString(context), code('cotx'));
   const err = Ref();
   const reply = ev.sendEventWithOptionsTimeoutError(0x3 | 0x10, 10, err);  // wait for the answer; never interact
-  if (reply.isNil()) throw Object.assign(new Error('play track failed'), {errorNumber: Number(err[0] && err[0].code) || 0});
+  if (reply.isNil()) fail('play track failed', Number(err[0] && err[0].code) || 0);
   const failed = reply.paramDescriptorForKeyword(code('errn'));
-  if (!failed.isNil() && failed.int32Value) throw Object.assign(new Error('play track refused'), {errorNumber: failed.int32Value});
+  if (!failed.isNil() && failed.int32Value) fail('play track refused', failed.int32Value);
 }
 
 function act(r) {
   if (r.op === 'list') return Object.keys(IDS).filter(running);
-  if (!running(r.app)) throw Object.assign(new Error('not running'), {errorNumber: -600});
+  if (!running(r.app)) fail('not running', -600);
   const a = app(r.app), spot = r.app === 'spotify';
   switch (r.op) {
     case 'get': return spot ? spotify(a) : music(a);
     case 'PlayPause': a.playpause(); break;
     case 'Play': a.play(); break;
-    case 'Pause': a.pause(); break;
     case 'Next': a.nextTrack(); break;
     case 'Previous': spot ? a.previousTrack() : a.backTrack(); break;
     case 'Seek': a.playerPosition = Math.max(0, a.playerPosition() + r.secs); break;
     case 'SetPosition': a.playerPosition = Math.max(0, r.secs); break;
     case 'OpenUri':
-      if (!spot) throw new Error('only Spotify opens links');
+      if (!spot) fail('only Spotify opens links', 0);
       playTrack(r.uri, r.context);
       break;
     case 'Shuffle': if (spot) a.shuffling = r.value; else a.shuffleEnabled = r.value; break;
@@ -148,7 +144,7 @@ function act(r) {
       else a.songRepeat = {None: 'off', Track: 'one', Playlist: 'all'}[r.value];
       break;
     case 'Volume': a.soundVolume = Math.round(r.value * 100); break;
-    default: throw new Error('unknown question ' + r.op);
+    default: fail('unknown question ' + r.op, 0);
   }
   return true;
 }
@@ -205,140 +201,98 @@ SIGNALS = ["com.spotify.client.PlaybackStateChanged", "com.apple.Music.playerInf
 class Bridge:
     """One osascript that answers questions, a line of JSON each way."""
 
-    LIFE = 3000  # questions before a fresh copy: osascript's bridge to Objective-C never gives memory back
-    WAIT = 30  # seconds; long enough to answer macOS's question about control the first time
+    LIFE = 3000  # questions before a fresh copy: osascript never gives the memory of its Apple events back
+    WAIT = 30  # seconds: time to answer macOS's question about control
 
     def __init__(self):
         self.lock = threading.Lock()
         self.proc = None
         self.asked = 0
-        self.buf = b""
-        self.errors = {}  # player -> the error number of its last answer, while it fails
+        self.errors = {}  # player -> the number of its last error, until it answers again
 
     def start(self):
+        self.asked = 0
         self.proc = subprocess.Popen(
             ["osascript", "-l", "JavaScript", "-e", SCRIPT],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            bufsize=0,
         )
-        self.asked, self.buf = 0, b""
 
     def stop(self):
-        p, self.proc = self.proc, None
-        if p:
-            try:
-                p.kill()
-                p.wait()
-                p.stdin.close()
-                p.stdout.close()
-            except OSError:
-                pass
+        self.proc.kill()
+        self.proc.communicate()
+        self.proc = None
 
-    def line(self):  # the next line it writes, or None if it says nothing in time
-        end = time.monotonic() + self.WAIT
-        fd = self.proc.stdout.fileno()
-        while b"\n" not in self.buf:
-            left = end - time.monotonic()
-            if left <= 0 or not select.select([fd], [], [], left)[0]:
-                return None
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                return None
-            self.buf += chunk
-        out, self.buf = self.buf.split(b"\n", 1)
-        return out
-
-    def ask(self, **q):  # -> the answer, or None
+    def ask(self, **question):  # -> the answer, or None
         with self.lock:
-            for attempt in (0, 1):
-                if not self.proc or self.proc.poll() is not None or self.asked >= self.LIFE:
-                    self.stop()
-                    try:
-                        self.start()
-                    except OSError:
-                        return None
+            if self.proc and (self.proc.poll() is not None or self.asked >= self.LIFE):
+                self.stop()
+            try:
+                if not self.proc:
+                    self.start()
                 self.asked += 1
-                try:
-                    self.proc.stdin.write(json.dumps(q).encode() + b"\n")
-                except OSError:  # it had ended: once more with a new one
+                self.proc.stdin.write(json.dumps(question).encode() + b"\n")
+                self.proc.stdin.flush()
+                answers = select.select([self.proc.stdout], [], [], self.WAIT)[0]
+                reply = json.loads(self.proc.stdout.readline() if answers else b"")
+            except (OSError, ValueError):  # gone or stuck. Not asked again: it may have been done
+                if self.proc:
                     self.stop()
-                    continue
-                got = self.line()
-                if got is None:  # stuck or gone: never send the same thing twice
-                    self.stop()
-                    return None
-                try:
-                    reply = json.loads(got)
-                except ValueError:
-                    self.stop()
-                    return None
-                if "error" in reply:
-                    if q.get("app"):
-                        self.errors[q["app"]] = reply.get("code")
-                    return None
-                self.errors.pop(q.get("app"), None)
-                return reply["ok"]
-            return None
+                return None
+        app = question.get("app")
+        if "error" in reply:
+            self.errors[app] = reply["code"]
+        else:
+            self.errors.pop(app, None)
+        return reply.get("ok")
 
 
 bridge = Bridge()
 
 
-def key(svc):
-    k = (svc or "")[len(PREFIX) :] if (svc or "").startswith(PREFIX) else None
-    return k if k in BUNDLES else None
+def players():
+    return bridge.ask(op="list") or []
 
 
-def call(svc, iface, method, sig=None, *args, path=None):  # as the D-Bus one: a tuple, or None if it failed
-    if method == "ListNames":
-        got = bridge.ask(op="list")
-        return None if got is None else ([PREFIX + k for k in got],)
-    k = key(svc)
-    if not k:
-        return None
-    if method == "GetAll":
-        got = bridge.ask(op="get", app=k)
-        return None if got is None else (got,)
-    if method == "Set":
-        q = dict(op=args[1], value=args[2].unpack())
-    elif method == "Seek":
-        q = dict(op="Seek", secs=args[0] / 1e6)
-    elif method == "SetPosition":
-        q = dict(op="SetPosition", secs=args[1] / 1e6)
+def props(name):
+    return bridge.ask(op="get", app=name)
+
+
+def put(name, prop, value):
+    bridge.ask(op=prop, app=name, value=value)
+
+
+def do(name, method, *args):
+    details = {}
+    if method in ("Seek", "SetPosition"):
+        details["secs"] = args[-1] / 1e6
     elif method == "OpenUri":
-        uri, _, context = args[0].partition("?context=")
-        q = dict(op="OpenUri", uri=uri, context=context or None)
-    else:
-        q = dict(op=method)
-    return None if bridge.ask(app=k, **q) is None else ()
+        details["uri"], _, details["context"] = args[0].partition("?context=")
+    bridge.ask(op=method, app=name, **details)
 
 
-def listen(poke):  # runs for as long as nowplaying does; poke() on every change
+def listen(poke):
     while True:
-        try:
-            p = subprocess.Popen(
-                ["osascript", "-l", "JavaScript", "-e", LISTEN % (os.getpid(), json.dumps(SIGNALS))],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                bufsize=0,
-            )
-        except OSError:
-            return  # the once-a-second look still works
+        script = LISTEN % (os.getpid(), json.dumps(SIGNALS))
+        p = subprocess.Popen(
+            ["osascript", "-l", "JavaScript", "-e", script],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        )
         while p.stdout.read(1):
             poke()
         p.wait()
         time.sleep(5)
 
 
-def problem():  # a hint for the screen when a player is open but can't be asked anything
-    for k, code in list(bridge.errors.items()):
-        if code == DENIED:
-            where = "System Settings › Privacy & Security › Automation"
-            return "let your terminal control %s: %s" % (NAMES[k], where)
-    return None
+def problem():
+    """What to tell the user when a player is open but may not be asked anything."""
+    denied = [app for app, code in list(bridge.errors.items()) if code == DENIED]
+    if denied:
+        return f"let your terminal control {denied[0].title()}: System Settings › Privacy & Security › Automation"
 
 
 def found():  # for --check: (name, version or None, what to do without it)

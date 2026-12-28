@@ -14,7 +14,7 @@ from . import tid
 
 MIX, Y24, Y99, LAST = (f"spotify:playlist:{tid(n)}" for n in ("mix", "y24", "y99", "last"))
 QUIET, FAR = (f"spotify:album:{tid(n)}" for n in ("quiet", "far"))
-LIKED = "spotify:user:me:collection"
+LIKED, LIKES = "spotify:user:me:collection", "spotify:playlist:" + tid("likes")
 PREFIXES = {decode.__name__: prefix for prefix, decode in spotify_db.KINDS.items()}
 
 
@@ -72,6 +72,13 @@ def liked(n, name, artist, when):
     uri, about = "spotify:track:" + tid(n), [(2, name), (4, "LP"), (8, artist), (9, when)]
     links = (3, "spotify:album:" + tid("allp")), (10, "spotify:artist:" + tid(norm(artist)))
     return {key("liked", uri): record((1, uri), *about, *links)}
+
+
+def likes(*songs):  # (song, when) of each: Liked Songs as Spotify 1.3 has them
+    dates = [(n, record((2, when * 1000))) for n, when in songs]
+    items = [(3, record((1, "spotify:track:" + tid(n)), (2, date))) for n, date in dates]
+    about = record((1, "Liked Songs"), (11, "liked-songs"))
+    return {key("playlist", LIKES): record((3, about), (5, record(*items)))}
 
 
 def log(seq, puts):  # one batch, in two pieces. None deletes

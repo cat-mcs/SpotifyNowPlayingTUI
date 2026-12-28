@@ -25,7 +25,7 @@ from .common import MAC, cache_path, clean, fold
 from .protobuf import fields, get, track_id, varint
 
 LIBRARY = cache_path("library.db")
-FORMAT = 6  # raise it when the tables change, or what goes into them
+FORMAT = 7  # raise it when the tables change, or what goes into them
 TABLES = f"""
 CREATE TABLE files (name PRIMARY KEY);
 CREATE TABLE lists (kind, uri, seq, file, value, PRIMARY KEY (kind, uri, seq, file)) WITHOUT ROWID;
@@ -193,13 +193,20 @@ def playlist(v):  # -> name, and what is in it: ids of songs, addresses of the r
     return text(get(v, 3, 1)), [uri.replace("spotify:track:", "") for uri in items]
 
 
+def likes(v):
+    """Spotify 1.3 keeps Liked Songs as a playlist, which isn't in your sidebar, and plays them under its address
+    -> when the last one was added, ids of all."""
+    dates = [get(x, 2, 2, default=0) for n, x in fields(get(v, 5)) if n == 3]
+    return max(dates) // 1000, [i for i in playlist(v)[1] if ":" not in i]
+
+
 def album(v):  # a spotify.metadata.Album -> type, ids of its songs
     v = get(v, 2, 2)
     kind = {2: "single", 3: "compilation", 4: "EP"}.get(get(v, 4), "album")
     return kind, [track_id(get(x, 1)) for n, disc in fields(v) if n == 11 for m, x in fields(disc) if m == 3]
 
 
-def liked(v):  # -> when, and a row for the tracks table, until the song's own record turns up
+def liked(v):  # a liked song -> when, and a row for the tracks table, until the song's own record turns up
     name, album = text(get(v, 2)), text(get(v, 4))
     artist = ", ".join(text(x) for n, x in fields(v) if n == 8)
     album_id, artist_id = (get(v, n).decode()[-22:] for n in (3, 10))
@@ -237,6 +244,8 @@ def read(job):  # one file -> its name, and rows for lists, tracks, albums and a
         if kind == "playlist" and not uri.startswith("spotify:playlist:"):
             continue
         try:
+            if kind == "playlist" and get(value, 3, 11) == b"liked-songs":
+                kind, decode = "likes", likes
             got = decode(value) if there else None
         except (ValueError, IndexError, KeyError, TypeError, AttributeError):
             continue
@@ -322,10 +331,13 @@ def sidebar(db):  # -> the rows of the playlists tab, and your saved albums
                 name, songs = newest("playlist", uri) or ("", [])
                 ids = [i for i in songs if ":" not in i]
                 rows.append(dict(kind="playlist", name=name or "Untitled", depth=depth, uri=uri, ids=ids))
-    songs = [uri[-22:] for _, uri in every("liked")]
+    (when, songs), alias = next(iter(every("likes")), ((0, []), ""))
+    liked = every("liked")
+    if liked and liked[0][0][0] > when:  # before 1.3. Later ones still have these, but don't add to them
+        songs = [uri[-22:] for _, uri in liked]
     if songs:
         uri = f"spotify:user:{user}:collection" if user else "spotify:collection"
-        rows.insert(0, dict(kind="playlist", name="Liked Songs", depth=0, uri=uri, ids=songs))
+        rows.insert(0, dict(kind="playlist", name="Liked Songs", depth=0, uri=uri, ids=songs, alias=alias))
     albums = []
     for (_, name, artist), uri in every("saved"):
         kind, ids = newest("album", uri) or ("album", [])  # without a record, the pane asks the web

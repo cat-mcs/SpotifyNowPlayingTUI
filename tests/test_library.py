@@ -42,6 +42,16 @@ class ReaderTest(Case):
         quiet, far = ("Quiet", "Band", "EP", [tid(5), tid(6), tid(7)]), ("Far", "Other", "album", [])
         self.assertEqual(got, [quiet, far])  # only the web knows the songs of the second
 
+    def test_liked_songs_of_spotify_1_3(self):  # it keeps the old records, but no longer adds to them
+        spotify.save("000002.log", spotify.log(9, spotify.likes((9, 300), (5, 203))))
+        spotify.read()
+        rows = self.sidebar()[0]
+        self.assertEqual((len(rows), rows[0]["uri"], rows[0]["alias"]), (7, spotify.LIKED, spotify.LIKES))
+        self.assertEqual(rows[0]["ids"], [tid(9), tid(5)])
+        spotify.save("000003.log", spotify.log(20, spotify.liked(2, "Song 2", "Band", 400)))
+        spotify.read()  # an older Spotify, which may have the new list from somewhere, but adds to its own
+        self.assertEqual(self.sidebar()[0][0]["ids"], [tid(n) for n in (2, 5, 1, 6, 8, 77)])
+
     def test_newest_record_counts(self):
         gone = dict.fromkeys(spotify.album(spotify.QUIET, "", "", 0))
         new = spotify.playlist(spotify.MIX, "Mixed", 5), spotify.song(200, "Hello", "Beyoncé"), gone
@@ -120,6 +130,16 @@ class LibraryTest(Case):
         self.assertEqual(
             self.state("list_player_play_request", record((1, state))), ("spotify:playlist:x", [], "")
         )
+
+    def test_playing_liked_songs(self):  # Spotify 1.3 names the playlist it keeps them in
+        lib, liked = self.lib, dict(name="Liked Songs", uri=spotify.LIKED, ids=[tid(1)], alias=spotify.LIKES)
+        lib.links = {tid(1): ("", "")}
+        self.patch(library, state_file=lambda: (1, "path"), read_state=lambda path: (spotify.LIKES, [], ""))
+        lib.set_track(tid(1))
+        lib.step()  # the library isn't there yet
+        lib.local.rows, lib.local.lists = [liked], {spotify.LIKED: ("Liked Songs", [tid(1)])}
+        lib.step()
+        self.assertEqual((lib.ctx, lib.views[0]["name"]), (spotify.LIKED, "Liked Songs"))
 
     def test_page(self):
         lib, two = self.lib, dict(title="Two", isPlayable=False)

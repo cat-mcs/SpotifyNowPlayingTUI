@@ -240,11 +240,14 @@ class Library:
         stamp, path = state_file()
         if stamp != self.stamp:
             self.stamp, self.disk = stamp, (path and read_state(path)) or self.disk
+        for row in self.local.rows:
+            if self.disk and self.disk[0] == row.get("alias"):  # Liked Songs, see spotify_db.likes()
+                self.disk = row["uri"], [], ""
         begun, plain = self.begun, urllib.parse.unquote_plus
         if begun:
             uri, was, at = begun
             if not self.disk or plain(self.disk[0]) != plain(uri):
-                # the file lags 3 s, may name other lists on the way, and never mentions Liked Songs
+                # the file lags 3 s, may name other lists on the way, and before 1.3 never mentions Liked Songs
                 name, ids = self.listing(uri) or ("", [])
                 unchanged = self.disk == was and self.where(self.track, ids) is not None
                 if unchanged or time.monotonic() - at < 8:
